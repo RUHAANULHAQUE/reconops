@@ -2,9 +2,12 @@ import type {
   AuditLogEntry,
   AuthUserProfile,
   BankStatementRecord,
+  ChargebackCaseItem,
   ColumnMappingProfile,
+  ErpConfig,
   GatewayProvider,
   GatewaySettlementRecord,
+  IngestionJobItem,
   MdrRuleTier,
   MerchantOrderRecord,
   PolicySettings,
@@ -30,20 +33,33 @@ export interface MappingWizardState {
   collected: Record<string, string>;
 }
 
+export interface StagedPoolCounts {
+  merchantOrders: number;
+  gatewaySettlements: number;
+  bankStatements: number;
+  unsettledOrders: number;
+  pendingBankSettlements: number;
+}
+
 export interface TerminalSessionState {
   user: AuthUserProfile | null;
   batchId: number | null;
   batchCode: string;
   batchLabel: string;
   cutoffIso: string;
+  rulesStale: boolean;
   policy: PolicySettings;
+  erpConfig: ErpConfig;
   rules: MdrRuleTier[];
   mappings: ColumnMappingProfile[];
   merchantRows: MerchantOrderRecord[];
   gatewayRows: GatewaySettlementRecord[];
   bankRows: BankStatementRecord[];
+  stagedCounts: StagedPoolCounts;
   recon: ReconResult | null;
   approvals: WriteoffApprovalItem[];
+  chargebacks: ChargebackCaseItem[];
+  jobs: IngestionJobItem[];
   localAudit: AuditLogEntry[];
 }
 
@@ -51,6 +67,7 @@ export interface IngestRequest {
   sourceKind: 'merchant' | 'gateway' | 'bank';
   gateway: GatewayProvider;
   mappingName?: string;
+  autoRecon?: boolean;
 }
 
 export interface TerminalActions {

@@ -2,10 +2,11 @@ import type { ExceptionItem, GeminiTriageResult } from '../types/recon.ts';
 import { auth } from '../lib/firebase.ts';
 import { formatINR, formatSignedINR } from '../utils/formatters.ts';
 
-export async function requestAiTriage(exception: ExceptionItem): Promise<GeminiTriageResult> {
-  const exceptionDiff = {
+function buildExceptionDiffPayload(exception: ExceptionItem) {
+  return {
     orderId: exception.order_id,
     exceptionType: exception.exception_type,
+    exposureSide: exception.exposure_side,
     gateway: exception.gateway,
     paymentRail: exception.payment_rail,
     cardNetwork: exception.card_network,
@@ -43,23 +44,27 @@ export async function requestAiTriage(exception: ExceptionItem): Promise<GeminiT
       narration: b.narration,
     })),
   };
+}
 
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+async function getRequiredAuthHeader(): Promise<Record<string, string>> {
   const user = auth.currentUser;
-  if (user) {
-    try {
-      const token = await user.getIdToken();
-      headers['Authorization'] = `Bearer ${token}`;
-    } catch {
-      // Fall back to unauthenticated triage
-    }
+  if (!user) {
+    throw new Error('Authentication required for AI triage. Run `login` first.');
   }
+  const token = await user.getIdToken();
+  return {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${token}`,
+  };
+}
 
+export async function requestAiTriage(exception: ExceptionItem): Promise<GeminiTriageResult> {
+  const headers = await getRequiredAuthHeader();
   const res = await fetch('/api/triage', {
     method: 'POST',
     headers,
     body: JSON.stringify({
-      exceptionDiff,
+      exceptionDiff: buildExceptionDiffPayload(exception),
       exceptionDbId: exception.db_id,
     }),
   });
@@ -69,4 +74,29 @@ export async function requestAiTriage(exception: ExceptionItem): Promise<GeminiT
     throw new Error(data.error || `AI Triage request failed (HTTP ${res.status})`);
   }
   return data.triage as GeminiTriageResult;
+}
+
+export async function requestBatchAiTriage(
+  exceptions: ExceptionItem[],
+): Promise<Array<{ orderId: string; triage?: GeminiTriageResult; error?: string }>> {
+  const headers = await getRequiredAuthHeader();
+  const res = await fetch('/api/triage/batch', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      items: exceptions.slice(0, 10).map((e) => ({
+        exceptionDiff: buildExceptionDiffPayload(e),
+        exceptionDbId: e.db_id,
+      })),
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Batch AI Triage failed (HTTP ${res.status})`);
+  }
+  return (data.results ?? []) as Array<{
+    orderId: string;
+    triage?: GeminiTriageResult;
+    error?: string;
+  }>;
 }

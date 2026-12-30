@@ -10,14 +10,18 @@ import {
 import {
   detectCsvSource,
   parseBankStatementCsv,
+  parseCamt053BankStatement,
   parseCsvMatrix,
   parseGatewayCsv,
   parseMerchantCsv,
+  parseMt940BankStatement,
 } from './utils/csvParser.ts';
+import { DEFAULT_ERP_CONFIG } from './utils/erpExporters.ts';
 import { evaluateSlaRemaining, formatAsciiTable } from './utils/asciiTable.ts';
 import { formatINR, formatTimestampIST } from './utils/formatters.ts';
 import { autocompleteInput } from './terminal/commandParser.ts';
 import {
+  deriveChargebacksFromAdjustments,
   executeTerminalCommand,
   persistAndReconcile,
   refreshCloudState,
@@ -48,14 +52,27 @@ function buildInitialSession(): TerminalSessionState {
     batchCode: demo.batchCode,
     batchLabel: demo.label,
     cutoffIso: demo.cutoffIso,
+    rulesStale: false,
     policy: { ...DEFAULT_POLICY_SETTINGS },
+    erpConfig: { ...DEFAULT_ERP_CONFIG, gatewayGstins: { ...DEFAULT_ERP_CONFIG.gatewayGstins } },
     rules: [...DEFAULT_MDR_RULES],
     mappings: [],
     merchantRows: demo.merchantRows,
     gatewayRows: demo.gatewayRows,
     bankRows: demo.bankRows,
+    stagedCounts: {
+      merchantOrders: demo.merchantRows.length,
+      gatewaySettlements: demo.gatewayRows.length,
+      bankStatements: demo.bankRows.length,
+      unsettledOrders: recon.orderClearingUpdates.filter(
+        (u) => u.clearingStatus === 'CAPTURED_UNSETTLED',
+      ).length,
+      pendingBankSettlements: recon.summary.rollingPendingBankCount,
+    },
     recon,
     approvals: [],
+    chargebacks: deriveChargebacksFromAdjustments(recon.adjustments, []),
+    jobs: [],
     localAudit: [
       {
         id: 1,
@@ -64,7 +81,7 @@ function buildInitialSession(): TerminalSessionState {
         actor_role: 'system',
         action: 'DEMO_PRELOADED',
         target: demo.batchCode,
-        details: `3-Way multi-gateway batch ready (${recon.matched.length} 3-way matched, ${recon.exceptions.length} exceptions, ${recon.adjustments.length} adjustments)`,
+        details: `3-Way multi-gateway rolling batch ready (${recon.matched.length} 3-way matched, ${recon.exceptions.length} exceptions, ${recon.adjustments.length} adjustments)`,
         created_at: new Date().toISOString(),
       },
     ],
@@ -85,7 +102,7 @@ function getBootBanner(state: TerminalSessionState): TerminalLine[] {
   return makeLines([
     { text: 'RECONOPS-TTY (Linux 6.8.0-finops x86_64) tty1', tone: 'bright' },
     {
-      text: 'Deterministic Integer-Paise 3-Way INR Payment Reconciliation Engine (Merchant <-> Gateway <-> Bank)',
+      text: 'Deterministic Integer-Paise Rolling T+N 3-Way INR Reconciliation Console (Merchant <-> Gateway <-> Bank)',
       tone: 'normal',
     },
     {
@@ -98,20 +115,26 @@ function getBootBanner(state: TerminalSessionState): TerminalLine[] {
     },
     {
       text: s
-        ? `3-Way Status : ${s.threeWayVerifiedCount}/${s.totalMerchantOrders} verified (${s.threeWayRatePct.toFixed(1)}%) | Open Exceptions: ${s.openExceptionsCount} (P0/P1: ${s.p0HighCount}) | Exposure: ${formatINR(s.grossExposurePaise)}`
+        ? `3-Way Status : ${s.threeWayVerifiedCount}/${s.capturedMerchantOrders} verified (${s.threeWayRatePct.toFixed(1)}%) | Open Exc: ${s.openExceptionsCount} (P0/P1: ${s.p0HighCount}) | Pending Bank T+N: ${s.rollingPendingBankCount}`
         : '3-Way Status : No batch loaded',
       tone: 'bright',
+    },
+    {
+      text: s
+        ? `Risk Exposure: Receivable At-Risk=${formatINR(s.receivableAtRiskPaise)} | Unallocated Cash Liability=${formatINR(s.unallocatedCashLiabilityPaise)}`
+        : 'Risk Exposure: -',
+      tone: 'normal',
     },
     {
       text: 'Storage Mode : LOCAL_SANDBOX (run `login` to authenticate with Google & sync Cloud SQL PostgreSQL)',
       tone: 'warn',
     },
     {
-      text: 'Quick Start  : `help` | `summary` | `exceptions` | `inspect ORD-2612-9301` | `sla --watch` | `triage ORD-2612-9301` | `export tally`',
+      text: 'Quick Start  : `help` | `summary` | `exceptions --page 1` | `inspect HDFCR52026122810001` | `chargebacks` | `config erp` | `export tally --stdout`',
       tone: 'muted',
     },
     {
-      text: 'CSV Drop     : Drag-and-drop any Merchant, Gateway (Razorpay/Cashfree/PayU/BillDesk/Paytm), or Bank CSV anywhere on this console.',
+      text: 'File Drop    : Drag-and-drop .csv, .mt940, .sta, or .xml (CAMT.053) anywhere — multi-gateway files merge cleanly; run `recon run` when staged.',
       tone: 'muted',
     },
     { text: '', tone: 'normal' },
@@ -252,7 +275,7 @@ export default function App() {
           await refreshCloudState(actionsRef.current);
         }
       } catch {
-        // Silent fallback to local sandbox if backend auth unavailable
+        // Silent fallback to local sandbox if user is not on invite/domain allowlist
       }
     });
     return () => unsub();
@@ -282,54 +305,194 @@ export default function App() {
     bottomRef.current?.scrollIntoView({ block: 'end' });
   }, [lines, watchSla]);
 
-  // Process CSV file from picker or drag-and-drop
-  const handleCsvFile = useCallback(
+  // Process uploaded/dropped file: server-side streaming when logged in; non-destructive merge staging in sandbox (Audit Items #4, #6, #21, #23)
+  const handleUploadedFile = useCallback(
     async (file: File, explicitReq?: IngestRequest | null) => {
+      const st = sessionRef.current;
+
+      // Authenticated path: stream raw file directly to PostgreSQL ingestion endpoint (zero browser main-thread parsing)
+      if (st.user) {
+        setBusy(true);
+        try {
+          const qs = new URLSearchParams({
+            filename: file.name,
+            kind: explicitReq?.sourceKind ?? 'auto',
+            autoRecon: explicitReq?.autoRecon ? 'true' : 'false',
+          });
+          if (explicitReq?.gateway) qs.set('gateway', explicitReq.gateway);
+          if (explicitReq?.mappingName) qs.set('mappingName', explicitReq.mappingName);
+
+          const lower = file.name.toLowerCase();
+          const contentType = lower.endsWith('.xml')
+            ? 'application/xml'
+            : lower.endsWith('.mt940') || lower.endsWith('.sta')
+              ? 'text/plain'
+              : 'text/csv';
+
+          print(`[UPLOAD] Streaming "${file.name}" (${(file.size / 1024).toFixed(1)} KB) to Cloud SQL ingestion worker...`, 'muted');
+          const res = await authFetch(`/api/ingest/upload?${qs.toString()}`, {
+            method: 'POST',
+            headers: { 'Content-Type': contentType },
+            body: file,
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            print(`[ERR] ${data.error || `Upload failed (HTTP ${res.status})`}`, 'error');
+            return;
+          }
+          if (data.poolCounts) {
+            updateState((prev) => ({ ...prev, stagedCounts: data.poolCounts }));
+          }
+          print(
+            `[INGEST OK] Job ${data.job?.job_code ?? '-'}: staged ${data.insertedRows} ${data.sourceKind} rows (${String(data.format).toUpperCase()}${data.preambleLinesSkipped ? `, skipped ${data.preambleLinesSkipped} bank preamble lines` : ''}).`,
+            'bright',
+          );
+          if (Array.isArray(data.warnings) && data.warnings.length > 0) {
+            print(`[WARN] ${data.warnings.slice(0, 3).join(' | ')}`, 'warn');
+          }
+          if (Array.isArray(data.errors) && data.errors.length > 0) {
+            print(`[WARN] ${data.errors.length} row errors (first: ${data.errors[0]})`, 'warn');
+          }
+          if (data.batch) {
+            updateState((prev) => ({
+              ...prev,
+              batchId: data.batch.batchId,
+              batchCode: data.batch.batchCode,
+              batchLabel: data.batch.label,
+              cutoffIso: data.batch.cutoffIso,
+              rulesStale: false,
+              recon: data.batch.result,
+            }));
+            print(`[AUTO-RECON OK] Batch ${data.batch.batchCode} reconciled.`, 'bright');
+          } else {
+            print('Staged into rolling clearing pool (other gateways preserved). Run `recon run` when ready.', 'muted');
+          }
+        } catch (err) {
+          print(`[ERR] ${err instanceof Error ? err.message : String(err)}`, 'error');
+        } finally {
+          setBusy(false);
+          setTimeout(() => inputRef.current?.focus(), 0);
+        }
+        return;
+      }
+
+      // Local sandbox mode: parse CSV / MT940 / CAMT.053 & merge-stage without wiping other gateways or firing 3 redundant recons
       const text = await file.text();
+      const lower = file.name.toLowerCase();
+      const isMt940 =
+        lower.endsWith('.mt940') ||
+        lower.endsWith('.sta') ||
+        (text.includes(':61:') && text.includes(':20:'));
+      const isCamt =
+        lower.endsWith('.xml') || text.includes('<BkToCstmrStmt') || text.includes('<Ntry>');
+
+      if (isMt940 || isCamt) {
+        const res = isMt940 ? parseMt940BankStatement(text) : parseCamt053BankStatement(text);
+        updateState((prev) => {
+          const map = new Map(prev.bankRows.map((b) => [b.bank_txn_id, b]));
+          for (const row of res.rows) map.set(row.bank_txn_id, row);
+          const merged = Array.from(map.values());
+          return {
+            ...prev,
+            bankRows: merged,
+            stagedCounts: { ...prev.stagedCounts, bankStatements: merged.length },
+          };
+        });
+        print(
+          `[INGEST OK] Staged ${res.rows.length} bank entries from "${file.name}" (${isMt940 ? 'SWIFT MT940' : 'ISO 20022 CAMT.053'}${res.errors.length ? `, ${res.errors.length} errors` : ''}). Run \`recon run\` to reconcile.`,
+          'bright',
+        );
+        return;
+      }
+
       const { headers } = parseCsvMatrix(text);
       if (headers.length === 0) {
-        print(`[ERR] File "${file.name}" is empty or unreadable CSV.`, 'error');
+        print(`[ERR] File "${file.name}" is empty or unreadable.`, 'error');
         return;
       }
 
       const detected = detectCsvSource(headers);
       const sourceKind = explicitReq?.sourceKind ?? detected.sourceKind;
-      const gateway = explicitReq?.gateway ?? detected.gateway ?? 'razorpay';
+      if (sourceKind === 'unknown') {
+        print(
+          `[ERR] Could not auto-detect CSV source from headers [${headers.slice(0, 6).join(', ')}]. Use \`ingest merchant|gateway|bank\`.`,
+          'error',
+        );
+        return;
+      }
+
+      const gateway = explicitReq?.gateway ?? detected.gateway;
       const customProfile = explicitReq?.mappingName
         ? sessionRef.current.mappings.find((m) => m.name === explicitReq.mappingName)
         : undefined;
 
       if (sourceKind === 'merchant') {
         const res = parseMerchantCsv(text, customProfile?.columnMap);
-        updateState((prev) => ({ ...prev, merchantRows: res.rows }));
+        updateState((prev) => {
+          const map = new Map(prev.merchantRows.map((m) => [m.order_id, m]));
+          for (const row of res.rows) map.set(row.order_id, row);
+          const merged = Array.from(map.values());
+          return {
+            ...prev,
+            merchantRows: merged,
+            stagedCounts: { ...prev.stagedCounts, merchantOrders: merged.length },
+          };
+        });
         print(
-          `[INGEST OK] Loaded ${res.rows.length} merchant orders from "${file.name}"${res.errors.length ? ` (${res.errors.length} skipped)` : ''}.`,
+          `[INGEST OK] Merged ${res.rows.length} merchant orders from "${file.name}"${res.warnings.length ? ` (${res.warnings.length} warnings)` : ''}.`,
           'bright',
         );
       } else if (sourceKind === 'bank') {
         const res = parseBankStatementCsv(text, customProfile?.columnMap);
-        updateState((prev) => ({ ...prev, bankRows: res.rows }));
+        updateState((prev) => {
+          const map = new Map(prev.bankRows.map((b) => [b.bank_txn_id, b]));
+          for (const row of res.rows) map.set(row.bank_txn_id, row);
+          const merged = Array.from(map.values());
+          return {
+            ...prev,
+            bankRows: merged,
+            stagedCounts: { ...prev.stagedCounts, bankStatements: merged.length },
+          };
+        });
         print(
-          `[INGEST OK] Loaded ${res.rows.length} bank statement UTR entries from "${file.name}"${res.errors.length ? ` (${res.errors.length} skipped)` : ''}.`,
+          `[INGEST OK] Merged ${res.rows.length} bank UTR entries from "${file.name}"${res.preambleLinesSkipped ? ` (skipped ${res.preambleLinesSkipped} bank preamble lines)` : ''}${res.errors.length ? ` (${res.errors.length} skipped)` : ''}.`,
           'bright',
         );
       } else {
         const res = parseGatewayCsv(text, gateway, customProfile?.columnMap);
-        updateState((prev) => ({ ...prev, gatewayRows: res.rows }));
+        if (res.errors.length > 0 && res.rows.length === 0) {
+          print(`[ERR] ${res.errors[0]}`, 'error');
+          return;
+        }
+        // Audit Item #6: MERGE by settlement_id instead of wiping other gateways!
+        updateState((prev) => {
+          const map = new Map(prev.gatewayRows.map((g) => [g.settlement_id, g]));
+          for (const row of res.rows) map.set(row.settlement_id, row);
+          const merged = Array.from(map.values());
+          return {
+            ...prev,
+            gatewayRows: merged,
+            stagedCounts: { ...prev.stagedCounts, gatewaySettlements: merged.length },
+          };
+        });
         print(
-          `[INGEST OK] Loaded ${res.rows.length} gateway settlement rows from "${file.name}" (adapter=${(res.detectedGateway ?? gateway).toUpperCase()}${customProfile ? `, profile=${customProfile.name}` : ''}).`,
+          `[INGEST OK] Merged ${res.rows.length} gateway settlement rows from "${file.name}" (adapter=${(res.detectedGateway ?? gateway ?? 'custom').toUpperCase()}, existing gateways preserved).`,
           'bright',
         );
       }
 
-      setBusy(true);
-      try {
-        await persistAndReconcile(actionsRef.current!);
-      } catch (err) {
-        print(`[ERR] ${err instanceof Error ? err.message : String(err)}`, 'error');
-      } finally {
-        setBusy(false);
-        setTimeout(() => inputRef.current?.focus(), 0);
+      if (explicitReq?.autoRecon) {
+        setBusy(true);
+        try {
+          await persistAndReconcile(actionsRef.current!);
+        } catch (err) {
+          print(`[ERR] ${err instanceof Error ? err.message : String(err)}`, 'error');
+        } finally {
+          setBusy(false);
+          setTimeout(() => inputRef.current?.focus(), 0);
+        }
+      } else {
+        print('Staging updated. Drop additional gateway/bank files or run `recon run` to reconcile.', 'muted');
       }
     },
     [print, updateState],
@@ -344,22 +507,25 @@ export default function App() {
       print('[INGEST] File selection cancelled.', 'muted');
       return;
     }
-    await handleCsvFile(file, req);
+    await handleUploadedFile(file, req);
   };
 
   const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setDragging(false);
     const files = Array.from(e.dataTransfer.files).filter((f) =>
-      f.name.toLowerCase().endsWith('.csv'),
+      /\.(csv|mt940|sta|xml)$/i.test(f.name),
     );
     if (files.length === 0) {
-      print('[WARN] Drop one or more .csv files (Merchant Ledger, Gateway Settlement, or Bank Statement).', 'warn');
+      print(
+        '[WARN] Drop one or more .csv, .mt940, .sta, or .xml (CAMT.053) files.',
+        'warn',
+      );
       return;
     }
     for (const f of files) {
-      print(`[DROP] Detected CSV "${f.name}" — auto-inspecting headers...`, 'muted');
-      await handleCsvFile(f, null);
+      print(`[DROP] Staging "${f.name}"...`, 'muted');
+      await handleUploadedFile(f, null);
     }
   };
 
@@ -371,8 +537,9 @@ export default function App() {
     const userTag = session.user
       ? `${session.user.email.split('@')[0]}@${session.user.role}`
       : 'guest@sandbox';
-    return `${userTag}[${session.batchCode}]:~$ `;
-  }, [session.batchCode, session.user, wizard]);
+    const staleTag = session.rulesStale ? ' [STALE RULES — run recon]' : '';
+    return `${userTag}[${session.batchCode}]${staleTag}:~$ `;
+  }, [session.batchCode, session.rulesStale, session.user, wizard]);
 
   const handleWizardSubmit = async (val: string) => {
     if (!wizard) return;
@@ -388,7 +555,6 @@ export default function App() {
       return;
     }
 
-    // Complete wizard and save profile
     const profile = {
       name: wizard.name,
       gatewayType: wizard.gatewayType,
@@ -484,17 +650,40 @@ export default function App() {
     }
     if (e.key === 'Tab' && !wizard) {
       e.preventDefault();
-      const orderIds = [
-        ...(session.recon?.exceptions.map((ex) => ex.order_id) ?? []),
-        ...(session.recon?.matched.map((m) => m.order_id) ?? []),
-      ];
-      const { completed, matches } = autocompleteInput(input, orderIds);
-      setInput(completed);
-      if (matches.length > 1) {
-        setTabHint(matches.join('   '));
-      } else {
-        setTabHint('');
+      const parts = input.trimStart().split(/\s+/);
+      const lastTok = /\s$/.test(input) ? '' : (parts[parts.length - 1] ?? '');
+
+      // Audit Item #4: Server-side indexed prefix autocomplete when signed in (never allocate 100k orderIds!)
+      if (session.user && parts.length >= 2 && lastTok.length >= 2) {
+        const qs = new URLSearchParams({ q: lastTok });
+        if (session.batchId) qs.set('batchId', String(session.batchId));
+        authFetch(`/api/search/suggest?${qs.toString()}`)
+          .then((r) => (r.ok ? r.json() : { suggestions: [] }))
+          .then((d) => {
+            const suggestions = Array.isArray(d.suggestions) ? (d.suggestions as string[]) : [];
+            const { completed, matches } = autocompleteInput(input, suggestions);
+            setInput(completed);
+            setTabHint(matches.length > 1 ? matches.join('   ') : '');
+          })
+          .catch(() => {});
+        return;
       }
+
+      // Bounded local candidate list (never iterates 100k rows)
+      const localCandidates: string[] = [];
+      for (const ex of (session.recon?.exceptions ?? []).slice(0, 80)) {
+        localCandidates.push(ex.order_id);
+      }
+      for (const b of session.bankRows.slice(0, 40)) {
+        localCandidates.push(b.utr_number);
+      }
+      for (const m of (session.recon?.matched ?? []).slice(0, 40)) {
+        localCandidates.push(m.order_id);
+      }
+
+      const { completed, matches } = autocompleteInput(input, localCandidates);
+      setInput(completed);
+      setTabHint(matches.length > 1 ? matches.join('   ') : '');
       return;
     }
     if (e.key === 'ArrowUp' && !wizard) {
@@ -521,9 +710,9 @@ export default function App() {
 
   const watchTableLines = useMemo(() => {
     if (!watchSla || !session.recon) return [];
-    const open = session.recon.exceptions.filter(
-      (e) => e.workflow_status !== 'Resolved' && e.workflow_status !== 'Written Off',
-    );
+    const open = session.recon.exceptions
+      .filter((e) => e.workflow_status !== 'Resolved' && e.workflow_status !== 'Written Off')
+      .slice(0, 30);
     return formatAsciiTable(
       [
         { header: 'SEV' },
@@ -565,20 +754,20 @@ export default function App() {
       <input
         ref={fileInputRef}
         type="file"
-        accept=".csv,text/csv"
+        accept=".csv,.mt940,.sta,.xml,text/csv,text/plain,application/xml"
         className="hidden"
         onChange={handleFileInputChange}
-        aria-label="Upload CSV file"
+        aria-label="Upload reconciliation statement file"
       />
 
       {dragging && (
         <div className="fixed inset-4 z-50 bg-[#050a05]/95 border border-dashed border-[#33ff66] flex items-center justify-center p-6 pointer-events-none">
           <pre className="text-sm text-[#a6ffbe] text-center leading-6">
-{`+-----------------------------------------------------------------------+
-|  DROP CSV FILE ONTO RECONOPS TTY                                      |
-|  Auto-detects Merchant Ledger, Bank Statement, or Gateway Settlement  |
-|  (Razorpay / Cashfree / PayU / BillDesk / Paytm)                      |
-+-----------------------------------------------------------------------+`}
+{`+---------------------------------------------------------------------------+
+|  DROP STATEMENT FILE ONTO RECONOPS TTY                                    |
+|  Supports .csv, SWIFT .mt940/.sta, and ISO 20022 CAMT.053 .xml            |
+|  Multi-gateway uploads merge cleanly into rolling pool — run \`recon run\`  |
++---------------------------------------------------------------------------+`}
           </pre>
         </div>
       )}
@@ -626,7 +815,9 @@ export default function App() {
           <form onSubmit={handleSubmit} className="flex items-center mt-1">
             <label
               htmlFor="tty-command-input"
-              className="whitespace-pre text-[#a6ffbe] font-semibold shrink-0"
+              className={`whitespace-pre font-semibold shrink-0 ${
+                session.rulesStale ? 'text-[#ffb800]' : 'text-[#a6ffbe]'
+              }`}
             >
               {busy ? '[executing...] ' : promptLabel}
             </label>

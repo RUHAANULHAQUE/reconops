@@ -6,7 +6,25 @@ export interface ParsedCommand {
 }
 
 /**
- * POSIX-style command tokenizer supporting quoted arguments and --flag value / --flag=value.
+ * Audit Item #22: Explicit boolean flag registry so standalone flags like
+ * `--stdout`, `--watch`, `--bulk`, `--break-glass`, `--auto-recon`, `--batch`
+ * NEVER swallow the next positional argument (e.g., `export --stdout tally`).
+ */
+export const BOOLEAN_FLAGS = new Set([
+  'stdout',
+  'watch',
+  'bulk',
+  'auto-recon',
+  'break-glass',
+  'batch',
+  'strict',
+  'raw',
+  'full',
+  'verify',
+]);
+
+/**
+ * POSIX-style command tokenizer supporting quoted arguments, boolean flags, and --flag value / --flag=value.
  */
 export function parseCommandLine(input: string): ParsedCommand {
   const raw = input.trim();
@@ -54,14 +72,21 @@ export function parseCommandLine(input: string): ParsedCommand {
       const stripped = tok.slice(2);
       const eqIdx = stripped.indexOf('=');
       if (eqIdx !== -1) {
-        flags[stripped.slice(0, eqIdx).toLowerCase()] = stripped.slice(eqIdx + 1);
+        const key = stripped.slice(0, eqIdx).toLowerCase();
+        const val = stripped.slice(eqIdx + 1);
+        flags[key] = BOOLEAN_FLAGS.has(key) ? val !== 'false' && val !== '0' : val;
       } else {
-        const next = tokens[i + 1];
-        if (next && !next.startsWith('--')) {
-          flags[stripped.toLowerCase()] = next;
-          i++;
+        const key = stripped.toLowerCase();
+        if (BOOLEAN_FLAGS.has(key)) {
+          flags[key] = true;
         } else {
-          flags[stripped.toLowerCase()] = true;
+          const next = tokens[i + 1];
+          if (next && !next.startsWith('--')) {
+            flags[key] = next;
+            i++;
+          } else {
+            flags[key] = true;
+          }
         }
       }
     } else {
@@ -83,19 +108,23 @@ export const ALL_COMMANDS = [
   'demo',
   'batches',
   'ingest',
+  'jobs',
   'sync',
   'mapping',
   'sample',
   'rules',
+  'config',
   'recon',
   'summary',
   'exceptions',
   'inspect',
   'adjustments',
+  'chargebacks',
   'matched',
   'sla',
   'triage',
   'status',
+  'assign',
   'comment',
   'writeoff',
   'approvals',
@@ -104,23 +133,27 @@ export const ALL_COMMANDS = [
 ] as const;
 
 const SUBCOMMANDS: Record<string, string[]> = {
-  users: ['list', 'role'],
+  users: ['list', 'role', 'invite', 'invites', 'revoke'],
   demo: ['load'],
   batches: ['list', 'load'],
   ingest: ['merchant', 'gateway', 'bank'],
-  sync: ['pull'],
+  jobs: ['list'],
+  sync: ['pull', 'gateway', 'bank'],
   mapping: ['list', 'show', 'create'],
-  sample: ['csv'],
+  sample: ['csv', 'hdfc', 'mt940'],
   rules: ['show', 'set', 'add', 'del'],
-  recon: ['run'],
+  config: ['erp'],
+  recon: ['run', 'status'],
+  chargebacks: ['list', 'update'],
   writeoff: ['request'],
   approvals: ['list', 'approve', 'reject'],
-  export: ['tally', 'zoho', 'netsuite', 'jira', 'slack', 'email', 'recon'],
+  audit: ['list', 'verify', 'export'],
+  export: ['tally', 'zoho', 'netsuite', 'jira', 'slack', 'email', 'recon', 'audit'],
 };
 
 export function autocompleteInput(
   input: string,
-  orderIds: string[],
+  identifiers: string[],
 ): { completed: string; matches: string[] } {
   const trimmedLeft = input.replace(/^\s+/, '');
   if (!trimmedLeft) {
@@ -152,11 +185,12 @@ export function autocompleteInput(
   }
 
   if (
-    ['inspect', 'triage', 'status', 'comment'].includes(cmd) ||
+    ['inspect', 'triage', 'status', 'assign', 'comment'].includes(cmd) ||
     (cmd === 'writeoff' && parts[1] === 'request') ||
+    (cmd === 'chargebacks' && parts[1] === 'update') ||
     (cmd === 'export' && ['jira', 'slack', 'email'].includes(parts[1] ?? ''))
   ) {
-    const matches = orderIds.filter((id) => id.toLowerCase().startsWith(last.toLowerCase()));
+    const matches = identifiers.filter((id) => id.toLowerCase().startsWith(last.toLowerCase()));
     if (matches.length === 1) {
       return { completed: `${baseParts.join(' ')} ${matches[0]} `, matches };
     }

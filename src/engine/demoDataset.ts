@@ -26,13 +26,14 @@ interface CleanSeedSpec {
   network: CardNetwork;
   grossInr: number;
   refundInr?: number;
+  asyncRefundUtr?: string;
   ts: string;
   settleDate: string;
   utr: string;
 }
 
 const CLEAN_SPECS: CleanSeedSpec[] = [
-  // Razorpay Batch UTR 1 (Multiple orders settled in a single bank UTR credit!)
+  // Razorpay Batch UTR 1 (Multiple orders settled in a single bank UTR credit)
   { orderId: 'ORD-2612-1001', txnId: 'MTX-90001', gateway: 'razorpay', rail: 'UPI', network: 'standard', grossInr: 4500, ts: '2026-12-27T10:15:00+05:30', settleDate: '2026-12-28', utr: 'HDFCR52026122810001' },
   { orderId: 'ORD-2612-1002', txnId: 'MTX-90002', gateway: 'razorpay', rail: 'Credit Card', network: 'visa_mc_domestic', grossInr: 24000, ts: '2026-12-27T10:42:00+05:30', settleDate: '2026-12-28', utr: 'HDFCR52026122810001' },
   { orderId: 'ORD-2612-1003', txnId: 'MTX-90003', gateway: 'razorpay', rail: 'Credit Card', network: 'corporate', grossInr: 85000, ts: '2026-12-27T11:20:00+05:30', settleDate: '2026-12-28', utr: 'HDFCR52026122810001' },
@@ -43,11 +44,11 @@ const CLEAN_SPECS: CleanSeedSpec[] = [
   { orderId: 'ORD-2612-1008', txnId: 'MTX-90008', gateway: 'razorpay', rail: 'Credit Card', network: 'rupay_credit', grossInr: 1600, ts: '2026-12-27T16:10:00+05:30', settleDate: '2026-12-28', utr: 'HDFCR52026122810002' },
   { orderId: 'ORD-2612-1009', txnId: 'MTX-90009', gateway: 'razorpay', rail: 'Credit Card', network: 'rupay_credit', grossInr: 19500, ts: '2026-12-27T16:40:00+05:30', settleDate: '2026-12-28', utr: 'HDFCR52026122810002' },
 
-  // Cashfree Batch UTRs
+  // Cashfree Batch UTRs (including ORD-2612-1013 with Asynchronous Split Refund under separate UTR!)
   { orderId: 'ORD-2612-1010', txnId: 'MTX-90010', gateway: 'cashfree', rail: 'UPI', network: 'standard', grossInr: 9200, ts: '2026-12-27T17:15:00+05:30', settleDate: '2026-12-28', utr: 'ICICR52026122820001' },
   { orderId: 'ORD-2612-1011', txnId: 'MTX-90011', gateway: 'cashfree', rail: 'NetBanking', network: 'standard', grossInr: 115000, ts: '2026-12-27T18:02:00+05:30', settleDate: '2026-12-28', utr: 'ICICR52026122820001' },
   { orderId: 'ORD-2612-1012', txnId: 'MTX-90012', gateway: 'cashfree', rail: 'Debit Card', network: 'visa_mc_domestic', grossInr: 16400, ts: '2026-12-28T09:14:00+05:30', settleDate: '2026-12-29', utr: 'ICICR52026122920002' },
-  { orderId: 'ORD-2612-1013', txnId: 'MTX-90013', gateway: 'cashfree', rail: 'Credit Card', network: 'visa_mc_domestic', grossInr: 34500, refundInr: 4500, ts: '2026-12-28T10:25:00+05:30', settleDate: '2026-12-29', utr: 'ICICR52026122920002' },
+  { orderId: 'ORD-2612-1013', txnId: 'MTX-90013', gateway: 'cashfree', rail: 'Credit Card', network: 'visa_mc_domestic', grossInr: 34500, refundInr: 4500, asyncRefundUtr: 'ICICR52026122920002', ts: '2026-12-28T10:25:00+05:30', settleDate: '2026-12-29', utr: 'ICICR52026122920002' },
   { orderId: 'ORD-2612-1014', txnId: 'MTX-90014', gateway: 'cashfree', rail: 'UPI', network: 'standard', grossInr: 6750, ts: '2026-12-28T11:30:00+05:30', settleDate: '2026-12-29', utr: 'ICICR52026122920002' },
   { orderId: 'ORD-2612-1015', txnId: 'MTX-90015', gateway: 'cashfree', rail: 'NetBanking', network: 'standard', grossInr: 78000, ts: '2026-12-28T12:20:00+05:30', settleDate: '2026-12-29', utr: 'ICICR52026122920002' },
 
@@ -58,7 +59,7 @@ const CLEAN_SPECS: CleanSeedSpec[] = [
   { orderId: 'ORD-2612-1019', txnId: 'MTX-90019', gateway: 'payu', rail: 'Credit Card', network: 'corporate', grossInr: 120000, ts: '2026-12-28T15:30:00+05:30', settleDate: '2026-12-29', utr: 'AXISR52026122930002' },
   { orderId: 'ORD-2612-1020', txnId: 'MTX-90020', gateway: 'payu', rail: 'NetBanking', network: 'standard', grossInr: 52000, ts: '2026-12-28T16:12:00+05:30', settleDate: '2026-12-29', utr: 'AXISR52026122930002' },
 
-  // BillDesk Batch UTRs
+  // BillDesk Batch UTRs (Intra-State Maharashtra GSTIN 27 -> CGST 9% + SGST 9%)
   { orderId: 'ORD-2612-1021', txnId: 'MTX-90021', gateway: 'billdesk', rail: 'NetBanking', network: 'standard', grossInr: 195000, ts: '2026-12-28T16:50:00+05:30', settleDate: '2026-12-29', utr: 'SBINR52026122940001' },
   { orderId: 'ORD-2612-1022', txnId: 'MTX-90022', gateway: 'billdesk', rail: 'Debit Card', network: 'visa_mc_domestic', grossInr: 22500, ts: '2026-12-28T17:35:00+05:30', settleDate: '2026-12-29', utr: 'SBINR52026122940001' },
   { orderId: 'ORD-2612-1023', txnId: 'MTX-90023', gateway: 'billdesk', rail: 'Credit Card', network: 'emi', grossInr: 48000, ts: '2026-12-28T18:10:00+05:30', settleDate: '2026-12-29', utr: 'SBINR52026122940001' },
@@ -87,7 +88,7 @@ export function buildDemoThreeWayDataset(): DemoThreeWayDataset {
     utrTotals.set(utr, prev);
   };
 
-  // 1) Clean 3-way verified transactions
+  // 1) Clean 3-way verified transactions (including split asynchronous REFUND row for ORD-2612-1013!)
   let stlIdx = 1001;
   for (const s of CLEAN_SPECS) {
     const gross = rupeesToPaise(s.grossInr);
@@ -99,6 +100,7 @@ export function buildDemoThreeWayDataset(): DemoThreeWayDataset {
       s.ts,
       DEFAULT_MDR_RULES,
       DEFAULT_POLICY_SETTINGS.gstRateBps,
+      s.gateway,
     );
     const expectedNet = gross - refund - mdrPaise - gstPaise;
 
@@ -115,31 +117,91 @@ export function buildDemoThreeWayDataset(): DemoThreeWayDataset {
       order_status: refund > 0 ? 'PARTIAL_REFUND' : 'CAPTURED',
     });
 
-    gatewayRows.push({
-      settlement_id: `STL-${stlIdx++}`,
-      order_id: s.orderId,
-      utr_number: s.utr,
-      gateway: s.gateway,
-      payment_rail: s.rail,
-      card_network: s.network,
-      entry_type: 'SALE',
-      gross_amount_paise: gross,
-      refund_amount_paise: refund,
-      mdr_fee_paise: mdrPaise,
-      gst_on_mdr_paise: gstPaise,
-      tds_paise: 0,
-      reserve_paise: 0,
-      adjustment_paise: 0,
-      net_settled_paise: expectedNet,
-      settlement_date: s.settleDate,
-      gateway_status: 'SETTLED',
-    });
+    if (s.asyncRefundUtr && refund > 0) {
+      // Split asynchronous SALE + separate REFUND row (Audit #5!)
+      const saleNet = gross - mdrPaise - gstPaise;
+      gatewayRows.push({
+        settlement_id: `STL-${stlIdx++}`,
+        order_id: s.orderId,
+        utr_number: s.utr,
+        gateway: s.gateway,
+        payment_rail: s.rail,
+        card_network: s.network,
+        entry_type: 'SALE',
+        gross_amount_paise: gross,
+        refund_amount_paise: 0,
+        mdr_fee_paise: mdrPaise,
+        gst_on_mdr_paise: gstPaise,
+        tds_paise: 0,
+        reserve_paise: 0,
+        adjustment_paise: 0,
+        net_settled_paise: saleNet,
+        settlement_date: s.settleDate,
+        gateway_status: 'SETTLED',
+      });
+      addUtrTotal(s.utr, saleNet, s.settleDate, s.gateway);
 
-    addUtrTotal(s.utr, expectedNet, s.settleDate, s.gateway);
+      gatewayRows.push({
+        settlement_id: `STL-REF-${stlIdx++}`,
+        order_id: s.orderId,
+        utr_number: s.asyncRefundUtr,
+        gateway: s.gateway,
+        payment_rail: s.rail,
+        card_network: s.network,
+        entry_type: 'REFUND',
+        gross_amount_paise: 0,
+        refund_amount_paise: refund,
+        mdr_fee_paise: 0,
+        gst_on_mdr_paise: 0,
+        tds_paise: 0,
+        reserve_paise: 0,
+        adjustment_paise: 0,
+        net_settled_paise: -refund,
+        settlement_date: s.settleDate,
+        gateway_status: 'REFUNDED',
+        notes: 'Asynchronous partial refund settled separately',
+      });
+      addUtrTotal(s.asyncRefundUtr, -refund, s.settleDate, s.gateway);
+    } else {
+      gatewayRows.push({
+        settlement_id: `STL-${stlIdx++}`,
+        order_id: s.orderId,
+        utr_number: s.utr,
+        gateway: s.gateway,
+        payment_rail: s.rail,
+        card_network: s.network,
+        entry_type: 'SALE',
+        gross_amount_paise: gross,
+        refund_amount_paise: refund,
+        mdr_fee_paise: mdrPaise,
+        gst_on_mdr_paise: gstPaise,
+        tds_paise: 0,
+        reserve_paise: 0,
+        adjustment_paise: 0,
+        net_settled_paise: expectedNet,
+        settlement_date: s.settleDate,
+        gateway_status: 'SETTLED',
+      });
+      addUtrTotal(s.utr, expectedNet, s.settleDate, s.gateway);
+    }
   }
 
+  // 1b) Non-captured FAILED merchant order (Audit #7: excluded cleanly from receivable exposure!)
+  merchantRows.push({
+    order_id: 'ORD-2612-0099',
+    merchant_txn_id: 'MTX-90099',
+    gateway: 'razorpay',
+    payment_rail: 'UPI',
+    card_network: 'standard',
+    gross_amount_paise: rupeesToPaise(8900),
+    refund_amount_paise: 0,
+    expected_net_paise: 0,
+    txn_timestamp: '2026-12-28T11:10:00+05:30',
+    order_status: 'FAILED',
+  });
+
   // 2) Clean Contractual Adjustments (reconciled cleanly inside existing UTRs!)
-  // a) Instant Refund Fee (-₹15 + 18% GST = -₹17.70) on ORD-2612-1013
+  // a) Instant Refund Fee (-₹15 + 18% GST = -₹17.70) on ORD-2612-1013 (Audit #10: preserves 270p GST ITC!)
   gatewayRows.push({
     settlement_id: `STL-ADJ-01`,
     order_id: 'ORD-2612-1013',
@@ -185,7 +247,7 @@ export function buildDemoThreeWayDataset(): DemoThreeWayDataset {
   });
   addUtrTotal('HDFCR52026122810002', 2500000, '2026-12-28', 'razorpay');
 
-  // c) Statutory TDS u/s 194O (1.00% on ORD-2612-1019 ₹1,20,000 -> -₹1,200.00)
+  // c) Statutory TDS u/s 194-O (Audit #11: 0.10% effective Oct 1, 2024 on ORD-2612-1019 ₹1,20,000 -> -₹120.00)
   gatewayRows.push({
     settlement_id: `STL-ADJ-03`,
     order_id: 'ORD-2612-1019',
@@ -198,15 +260,15 @@ export function buildDemoThreeWayDataset(): DemoThreeWayDataset {
     refund_amount_paise: 0,
     mdr_fee_paise: 0,
     gst_on_mdr_paise: 0,
-    tds_paise: 120000,
+    tds_paise: 12000,
     reserve_paise: 0,
-    adjustment_paise: -120000,
-    net_settled_paise: -120000,
+    adjustment_paise: -12000,
+    net_settled_paise: -12000,
     settlement_date: '2026-12-29',
     gateway_status: 'ADJUSTED',
-    notes: 'Statutory 1.00% Section 194O TDS deduction',
+    notes: 'Statutory 0.10% Section 194-O TDS deduction (effective Oct 1, 2024)',
   });
-  addUtrTotal('AXISR52026122930002', -120000, '2026-12-29', 'payu');
+  addUtrTotal('AXISR52026122930002', -12000, '2026-12-29', 'payu');
 
   // 3) Planted Exception #1 & #2: MISSING_IN_GATEWAY
   merchantRows.push({
@@ -256,7 +318,7 @@ export function buildDemoThreeWayDataset(): DemoThreeWayDataset {
   });
   addUtrTotal('HDFCR52026122991001', 2828616, '2026-12-29', 'razorpay');
 
-  // 5) Planted Exception #4: DUPLICATE_DEBIT (same order settled twice on two UTRs)
+  // 5) Planted Exception #4: DUPLICATE_DEBIT (same order settled twice as SALE on two UTRs)
   {
     const gross = rupeesToPaise(19500);
     const { mdrPaise, gstPaise } = calculateExpectedFeesPaise(
@@ -266,6 +328,7 @@ export function buildDemoThreeWayDataset(): DemoThreeWayDataset {
       '2026-12-28T13:05:00+05:30',
       DEFAULT_MDR_RULES,
       1800,
+      'cashfree',
     );
     const net = gross - mdrPaise - gstPaise;
     merchantRows.push({
@@ -324,7 +387,7 @@ export function buildDemoThreeWayDataset(): DemoThreeWayDataset {
     addUtrTotal('ICICR52026122989002', net, '2026-12-29', 'cashfree');
   }
 
-  // 6) Planted Exception #5 & #6: AMOUNT_MISMATCH
+  // 6) Planted Exception #5: AMOUNT_MISMATCH
   {
     const gross = rupeesToPaise(32000);
     const { mdrPaise, gstPaise } = calculateExpectedFeesPaise(
@@ -334,6 +397,7 @@ export function buildDemoThreeWayDataset(): DemoThreeWayDataset {
       '2026-12-28T15:00:00+05:30',
       DEFAULT_MDR_RULES,
       1800,
+      'payu',
     );
     const mNet = gross - mdrPaise - gstPaise;
     const gwRefund = rupeesToPaise(8500);
@@ -372,7 +436,7 @@ export function buildDemoThreeWayDataset(): DemoThreeWayDataset {
     addUtrTotal('AXISR52026122987001', gwNet, '2026-12-29', 'payu');
   }
 
-  // 7) Planted Exception #7 & #8: FEE_OR_GST_VARIANCE (RuPay Debit charged 0.90% instead of 0%, Corporate Card charged 3.10% instead of 2.50%)
+  // 7) Planted Exception #6 & #7: FEE_OR_GST_VARIANCE
   {
     const gross = rupeesToPaise(24000);
     const wrongMdr = Math.round((gross * 90) / 10000);
@@ -419,8 +483,9 @@ export function buildDemoThreeWayDataset(): DemoThreeWayDataset {
       '2026-12-29T10:15:00+05:30',
       DEFAULT_MDR_RULES,
       1800,
+      'razorpay',
     );
-    const wrongMdr = Math.round((gross * 310) / 10000); // 3.10% instead of 2.50%
+    const wrongMdr = Math.round((gross * 310) / 10000);
     const wrongGst = Math.round((wrongMdr * 1800) / 10000);
     merchantRows.push({
       order_id: 'ORD-2612-8602',
@@ -456,7 +521,7 @@ export function buildDemoThreeWayDataset(): DemoThreeWayDataset {
     addUtrTotal('HDFCR52026123086002', gross - wrongMdr - wrongGst, '2026-12-30', 'razorpay');
   }
 
-  // 8) Planted Exception #9: TIMING_CUTOFF_DELAY (Late night 23:45 IST inside 24h SLA)
+  // 8) Planted Exception #8: TIMING_CUTOFF_DELAY (Late night 23:45 IST inside 24h T+1 SLA)
   merchantRows.push({
     order_id: 'ORD-2612-8501',
     merchant_txn_id: 'MTX-98501',
@@ -470,16 +535,17 @@ export function buildDemoThreeWayDataset(): DemoThreeWayDataset {
     order_status: 'CAPTURED',
   });
 
-  // 9) Planted Exception #10 & #11: BANK_CREDIT_MISSING (Leg 1 matches, UTR absent in bank statement!)
+  // 9) Planted Exception #9 & #10: BANK_CREDIT_MISSING (settled 2026-12-26 > 2 business days ago, no bank credit!)
   {
     const gross = rupeesToPaise(54000);
     const { mdrPaise, gstPaise } = calculateExpectedFeesPaise(
       gross,
       'Credit Card',
       'visa_mc_domestic',
-      '2026-12-28T11:10:00+05:30',
+      '2026-12-25T11:10:00+05:30',
       DEFAULT_MDR_RULES,
       1800,
+      'payu',
     );
     const net = gross - mdrPaise - gstPaise;
     merchantRows.push({
@@ -491,13 +557,13 @@ export function buildDemoThreeWayDataset(): DemoThreeWayDataset {
       gross_amount_paise: gross,
       refund_amount_paise: 0,
       expected_net_paise: net,
-      txn_timestamp: '2026-12-28T11:10:00+05:30',
+      txn_timestamp: '2026-12-25T11:10:00+05:30',
       order_status: 'CAPTURED',
     });
     gatewayRows.push({
       settlement_id: 'STL-9301',
       order_id: 'ORD-2612-9301',
-      utr_number: 'AXISR52026122993001', // deliberately NOT added to bankRows
+      utr_number: 'AXISR52026122693001',
       gateway: 'payu',
       payment_rail: 'Credit Card',
       card_network: 'visa_mc_domestic',
@@ -510,11 +576,12 @@ export function buildDemoThreeWayDataset(): DemoThreeWayDataset {
       reserve_paise: 0,
       adjustment_paise: 0,
       net_settled_paise: net,
-      settlement_date: '2026-12-29',
+      settlement_date: '2026-12-26',
       gateway_status: 'SETTLED',
     });
   }
   {
+    // Leg-2 Rolling NEFT Grace Window Demo (settled 2026-12-29 evening -> 1 business day elapsed < 2-day grace)
     const gross = rupeesToPaise(21500);
     merchantRows.push({
       order_id: 'ORD-2612-9302',
@@ -531,7 +598,7 @@ export function buildDemoThreeWayDataset(): DemoThreeWayDataset {
     gatewayRows.push({
       settlement_id: 'STL-9302',
       order_id: 'ORD-2612-9302',
-      utr_number: 'ICICR52026122993002', // deliberately NOT added to bankRows
+      utr_number: 'ICICR52026122993002',
       gateway: 'cashfree',
       payment_rail: 'UPI',
       card_network: 'standard',
@@ -549,27 +616,28 @@ export function buildDemoThreeWayDataset(): DemoThreeWayDataset {
     });
   }
 
-  // 10) Planted Exception #12: BANK_AMOUNT_MISMATCH (Bank credited ₹1,250 less than Gateway UTR)
+  // 10) Planted Exception #11: BANK_AMOUNT_MISMATCH (Short-credited bulk UTR quarantines ALL orders under it!)
   {
-    const gross = rupeesToPaise(45000);
-    const { mdrPaise, gstPaise } = calculateExpectedFeesPaise(
-      gross,
+    const gross1 = rupeesToPaise(45000);
+    const { mdrPaise: m1, gstPaise: g1 } = calculateExpectedFeesPaise(
+      gross1,
       'NetBanking',
       'standard',
       '2026-12-28T12:15:00+05:30',
       DEFAULT_MDR_RULES,
       1800,
+      'billdesk',
     );
-    const net = gross - mdrPaise - gstPaise;
+    const net1 = gross1 - m1 - g1;
     merchantRows.push({
       order_id: 'ORD-2612-9401',
       merchant_txn_id: 'MTX-99401',
       gateway: 'billdesk',
       payment_rail: 'NetBanking',
       card_network: 'standard',
-      gross_amount_paise: gross,
+      gross_amount_paise: gross1,
       refund_amount_paise: 0,
-      expected_net_paise: net,
+      expected_net_paise: net1,
       txn_timestamp: '2026-12-28T12:15:00+05:30',
       order_status: 'CAPTURED',
     });
@@ -581,30 +649,29 @@ export function buildDemoThreeWayDataset(): DemoThreeWayDataset {
       payment_rail: 'NetBanking',
       card_network: 'standard',
       entry_type: 'SALE',
-      gross_amount_paise: gross,
+      gross_amount_paise: gross1,
       refund_amount_paise: 0,
-      mdr_fee_paise: mdrPaise,
-      gst_on_mdr_paise: gstPaise,
+      mdr_fee_paise: m1,
+      gst_on_mdr_paise: g1,
       tds_paise: 0,
       reserve_paise: 0,
       adjustment_paise: 0,
-      net_settled_paise: net,
+      net_settled_paise: net1,
       settlement_date: '2026-12-29',
       gateway_status: 'SETTLED',
     });
-    // Bank statement short by ₹1,250.00
     bankRows.push({
       bank_txn_id: 'BNK-9401',
       value_date: '2026-12-29',
       utr_number: 'SBINR52026122994001',
-      credit_paise: net - rupeesToPaise(1250),
+      credit_paise: net1 - rupeesToPaise(1250),
       debit_paise: 0,
       narration: 'NEFT/BILLDESK NODAL SETTLEMENT SBINR52026122994001',
       bank_account: 'HDFC-CA-50200048192011',
     });
   }
 
-  // 11) Planted Exception #13: CHARGEBACK_DISPUTE (unreversed debit on ORD-2612-1002)
+  // 11) Planted Exception #12: CHARGEBACK_DISPUTE (unreversed debit on ORD-2612-1002)
   gatewayRows.push({
     settlement_id: 'STL-CB-7701',
     order_id: 'ORD-2612-1002',
@@ -627,7 +694,7 @@ export function buildDemoThreeWayDataset(): DemoThreeWayDataset {
   });
   addUtrTotal('HDFCR52026123010003', -rupeesToPaise(12000), '2026-12-30', 'razorpay');
 
-  // 12) Planted Exception #14: RESERVE_OR_TDS_VARIANCE (excessive 5% rolling reserve hold on ORD-2612-1021 ₹1,95,000 -> -₹9,750 vs 2% cap ₹3,900)
+  // 12) Planted Exception #13: RESERVE_OR_TDS_VARIANCE (excessive 5% rolling reserve hold on ORD-2612-1021)
   gatewayRows.push({
     settlement_id: 'STL-RES-7801',
     order_id: 'ORD-2612-1021',
@@ -665,7 +732,7 @@ export function buildDemoThreeWayDataset(): DemoThreeWayDataset {
     });
   }
 
-  // 13) Planted Exception #15: UNMATCHED_BANK_CREDIT (UTR present in bank statement, absent in gateway files)
+  // 13) Planted Exception #14: UNMATCHED_BANK_CREDIT
   bankRows.push({
     bank_txn_id: 'BNK-9501',
     value_date: '2026-12-29',
@@ -678,7 +745,7 @@ export function buildDemoThreeWayDataset(): DemoThreeWayDataset {
 
   return {
     batchCode: 'BATCH-2612-3WAY',
-    label: 'India FinTech 3-Way Multi-Gateway Batch (27–30 Dec 2026)',
+    label: 'India FinTech Rolling T+N 3-Way Multi-Gateway Batch (27–30 Dec 2026)',
     cutoffIso,
     merchantRows,
     gatewayRows,
@@ -686,10 +753,6 @@ export function buildDemoThreeWayDataset(): DemoThreeWayDataset {
   };
 }
 
-/**
- * Generates realistic gateway-specific sample CSV payloads (Razorpay, Cashfree, PayU, BillDesk, Paytm)
- * plus Merchant Ledger and Bank Statement CSVs for `sync pull` and sample export testing.
- */
 export function generateGatewayNativeCsv(gateway: GatewayProvider): string {
   const demo = buildDemoThreeWayDataset();
   const rows = demo.gatewayRows.filter((r) => r.gateway === gateway);
@@ -797,7 +860,6 @@ export function generateGatewayNativeCsv(gateway: GatewayProvider): string {
     ].join('\n');
   }
 
-  // Paytm or canonical
   const header =
     'settlement_id,order_id,utr_number,gateway,payment_rail,card_network,entry_type,gross_amount_inr,refund_amount_inr,mdr_fee_inr,gst_on_mdr_inr,net_settled_inr,settlement_date,gateway_status';
   return [
@@ -821,4 +883,60 @@ export function generateGatewayNativeCsv(gateway: GatewayProvider): string {
       ].join(','),
     ),
   ].join('\n');
+}
+
+/**
+ * Generates a realistic HDFC Bank Corporate CSV export WITH 7 preamble summary lines,
+ * DD/MM/YYYY dates, and UTRs embedded inside Narration (Audit Item #21).
+ */
+export function generateRealisticHdfcBankCsv(): string {
+  const demo = buildDemoThreeWayDataset();
+  const preamble = [
+    'HDFC BANK LIMITED - CORPORATE CURRENT ACCOUNT STATEMENT',
+    'Account Holder : RECONOPS FINTECH INDIA PVT LTD',
+    'Account Number : 50200048192011',
+    'IFSC Code      : HDFC0000240',
+    'Statement From : 27/12/2026 To 30/12/2026',
+    'Currency       : INR',
+    '------------------------------------------------------------',
+    'Date,Narration,Chq./Ref.No.,Value Dt,Withdrawal Amt.,Deposit Amt.,Closing Balance',
+  ];
+  let running = 50000000; // ₹5,00,000.00 opening
+  const rows = demo.bankRows.map((b) => {
+    running += b.credit_paise - b.debit_paise;
+    const [yyyy, mm, dd] = b.value_date.split('-');
+    const ddmmyyyy = `${dd}/${mm}/${yyyy}`;
+    return [
+      ddmmyyyy,
+      `"${b.narration}"`,
+      '0000000000000000',
+      ddmmyyyy,
+      b.debit_paise > 0 ? (b.debit_paise / 100).toFixed(2) : '',
+      b.credit_paise > 0 ? (b.credit_paise / 100).toFixed(2) : '',
+      (running / 100).toFixed(2),
+    ].join(',');
+  });
+  return [...preamble, ...rows, 'End of Statement'].join('\n');
+}
+
+/**
+ * Generates a realistic SWIFT MT940 bank statement sample (Audit Item #23).
+ */
+export function generateSampleMt940(): string {
+  const demo = buildDemoThreeWayDataset();
+  const lines = [
+    ':20:RECONOPS20261230',
+    ':25:HDFC-CA-50200048192011',
+    ':28C:00124/001',
+    ':60F:C261227INR500000,00',
+  ];
+  for (const b of demo.bankRows) {
+    const yymmdd = b.value_date.replace(/-/g, '').slice(2);
+    const dc = b.credit_paise >= b.debit_paise ? 'C' : 'D';
+    const amt = ((b.credit_paise || b.debit_paise) / 100).toFixed(2).replace('.', ',');
+    lines.push(`:61:${yymmdd}${yymmdd.slice(2)}${dc}${amt}NTRF${b.utr_number}`);
+    lines.push(`:86:${b.narration}`);
+  }
+  lines.push(':62F:C261230INR1200000,00');
+  return lines.join('\n');
 }

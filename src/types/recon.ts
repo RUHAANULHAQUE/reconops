@@ -1,4 +1,4 @@
-export type PaymentRail = 'UPI' | 'Credit Card' | 'Debit Card' | 'NetBanking';
+export type PaymentRail = 'UPI' | 'Credit Card' | 'Debit Card' | 'NetBanking' | 'UNKNOWN';
 
 export type CardNetwork =
   | 'standard'
@@ -15,7 +15,8 @@ export type GatewayProvider =
   | 'payu'
   | 'billdesk'
   | 'paytm'
-  | 'custom';
+  | 'custom'
+  | 'unknown';
 
 export type AdjustmentType =
   | 'CHARGEBACK_DEBIT'
@@ -25,13 +26,24 @@ export type AdjustmentType =
   | 'ROLLING_RESERVE_RELEASE'
   | 'TDS_194O';
 
-export type GatewayEntryType = 'SALE' | AdjustmentType;
+export type GatewayEntryType = 'SALE' | 'REFUND' | AdjustmentType;
+
+export type ClearingStatus =
+  | 'CAPTURED_UNSETTLED'
+  | 'GATEWAY_SETTLED_PENDING_BANK'
+  | 'THREE_WAY_MATCHED'
+  | 'NON_CAPTURE_EXCLUDED'
+  | 'EXCEPTION_HOLD'
+  | 'WRITTEN_OFF';
 
 export type ExceptionType =
   | 'MISSING_IN_GATEWAY'
   | 'ORPHAN_IN_GATEWAY'
   | 'DUPLICATE_DEBIT'
+  | 'DUPLICATE_MERCHANT_ORDER'
+  | 'UNCAPTURED_SETTLED'
   | 'AMOUNT_MISMATCH'
+  | 'REFUND_MISMATCH'
   | 'FEE_OR_GST_VARIANCE'
   | 'TIMING_CUTOFF_DELAY'
   | 'BANK_CREDIT_MISSING'
@@ -39,6 +51,11 @@ export type ExceptionType =
   | 'UNMATCHED_BANK_CREDIT'
   | 'CHARGEBACK_DISPUTE'
   | 'RESERVE_OR_TDS_VARIANCE';
+
+export type ExposureSide =
+  | 'RECEIVABLE_AT_RISK'
+  | 'UNALLOCATED_CASH_LIABILITY'
+  | 'TIMING_ONLY';
 
 export type WorkflowStatus =
   | 'Open'
@@ -52,20 +69,50 @@ export type SlaSeverity = 'P0' | 'P1' | 'P2' | 'P3';
 
 export type UserRole = 'analyst' | 'finance_manager' | 'admin';
 
+export type FeeMode = 'bps' | 'flat' | 'max_flat_bps' | 'flat_plus_bps';
+export type FeeBearer = 'MERCHANT' | 'CUSTOMER';
+
 export interface PolicySettings {
   gstRateBps: number; // 1800 = 18.00%
   tolerancePaise: number; // 5 = ₹0.05
   slaCutoffHours: number; // 24 or 48
   writeoffThresholdPaise: number; // 500000 = ₹5,000.00
+  tdsRateBps: number; // 10 = 0.10% statutory u/s 194-O effective Oct 1, 2024
+  reserveCapBps: number; // 200 = 2.00% default contractual rolling reserve cap
+  bankSettlementGraceDays: number; // 2 business days for NEFT/RTGS Leg-2 weekend/holiday rolling window
+  rulesUpdatedAt?: string;
+}
+
+export interface ErpConfig {
+  legalEntityName: string;
+  merchantGstin: string; // e.g. 27AABCR1234F1Z5 (state code = first 2 digits)
+  gatewayGstins: Record<string, string>; // gateway -> GSTIN
+  bankLedgerName: string;
+  mdrExpenseLedger: string;
+  salesClearingLedger: string;
+  roundingVarianceLedger: string;
+  cgstInputLedger: string;
+  sgstInputLedger: string;
+  igstInputLedger: string;
+  tdsReceivableLedger: string;
+  rollingReserveLedger: string;
+  chargebackControlLedger: string;
+  instantRefundFeeLedger: string;
+  updatedBy?: string;
+  updatedAt?: string;
 }
 
 export interface MdrRuleTier {
   id?: number;
+  gateway: GatewayProvider | 'all';
   rail: PaymentRail;
   cardNetwork: CardNetwork;
   minAmountPaise: number;
   maxAmountPaise: number | null;
   mdrBps: number; // integer basis points (e.g. 180 = 1.80%)
+  flatFeePaise: number; // flat fee in integer paise (e.g. 1500 = ₹15.00)
+  feeMode: FeeMode; // 'bps' | 'flat' | 'max_flat_bps' | 'flat_plus_bps'
+  feeBearer: FeeBearer; // 'MERCHANT' | 'CUSTOMER'
   effectiveFrom: string; // YYYY-MM-DD
   effectiveTo: string | null;
   isActive: boolean;
@@ -82,6 +129,8 @@ export interface MerchantOrderRecord {
   expected_net_paise: number;
   txn_timestamp: string;
   order_status: string;
+  clearing_status?: ClearingStatus;
+  duplicate_count?: number;
 }
 
 export interface GatewaySettlementRecord {
@@ -103,6 +152,7 @@ export interface GatewaySettlementRecord {
   settlement_date: string;
   gateway_status: string;
   notes?: string;
+  clearing_status?: ClearingStatus;
 }
 
 export interface BankStatementRecord {
@@ -113,6 +163,7 @@ export interface BankStatementRecord {
   debit_paise: number;
   narration: string;
   bank_account: string;
+  source_format?: 'csv' | 'mt940' | 'camt053';
 }
 
 export interface AdjustmentLedgerItem {
@@ -186,6 +237,8 @@ export interface WriteoffApprovalItem {
   exception_id: number;
   batch_id: number;
   order_id: string;
+  request_type: 'WRITEOFF' | 'HIGH_VALUE_RESOLUTION';
+  target_status: WorkflowStatus;
   exposure_paise: number;
   requested_by_uid: string;
   requested_by_email: string;
@@ -198,6 +251,43 @@ export interface WriteoffApprovalItem {
   reviewed_at: string | null;
 }
 
+export interface ChargebackCaseItem {
+  id: number;
+  case_code: string;
+  order_id: string;
+  settlement_id: string;
+  utr_number: string;
+  gateway: GatewayProvider;
+  arn: string;
+  dispute_id: string;
+  reason_code: string;
+  amount_paise: number;
+  representment_deadline: string;
+  evidence_ref: string | null;
+  case_status: 'OPEN' | 'EVIDENCE_SUBMITTED' | 'WON' | 'LOST' | 'ACCEPTED';
+  assigned_to: string | null;
+  notes: string;
+  updated_at: string;
+}
+
+export interface IngestionJobItem {
+  id: number;
+  job_code: string;
+  source_kind: 'merchant' | 'gateway' | 'bank';
+  gateway: string;
+  format: 'csv' | 'mt940' | 'camt053' | 'sftp_api';
+  filename: string;
+  status: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED';
+  total_rows: number;
+  inserted_rows: number;
+  skipped_rows: number;
+  error_count: number;
+  summary: string;
+  created_by: string;
+  created_at: string;
+  completed_at: string | null;
+}
+
 export interface ExceptionItem {
   id: string;
   db_id?: number;
@@ -207,6 +297,7 @@ export interface ExceptionItem {
   payment_rail: PaymentRail;
   card_network: CardNetwork;
   exception_type: ExceptionType;
+  exposure_side: ExposureSide;
   applied_mdr_bps: number;
   merchant_record: MerchantOrderRecord | null;
   gateway_records: GatewaySettlementRecord[];
@@ -227,7 +318,10 @@ export interface ExceptionItem {
   sla_severity: SlaSeverity;
   sla_hours: number;
   sla_deadline_at: string;
+  detected_at?: string;
   workflow_status: WorkflowStatus;
+  assigned_to?: string | null;
+  linked_bank_utr?: string | null;
   resolution_note?: string | null;
   triage?: GeminiTriageResult | null;
   comments?: ExceptionComment[];
@@ -262,6 +356,8 @@ export interface GatewaySummary {
 
 export interface ReconSummary {
   totalMerchantOrders: number;
+  capturedMerchantOrders: number;
+  nonCapturedExcludedCount: number;
   totalGatewayRows: number;
   totalBankRows: number;
   totalMerchantGrossPaise: number;
@@ -273,6 +369,11 @@ export interface ReconSummary {
   leg2BankVariancePaise: number;
   netFinancialVariancePaise: number;
   grossExposurePaise: number;
+  receivableAtRiskPaise: number;
+  unallocatedCashLiabilityPaise: number;
+  rollingPendingBankCount: number;
+  rollingPendingBankPaise: number;
+  autoClosedCarryForwardCount: number;
   matchedCount: number;
   threeWayVerifiedCount: number;
   autoMatchRatePct: number;
@@ -289,6 +390,8 @@ export interface ReconResult {
   matched: MatchedLedgerItem[];
   exceptions: ExceptionItem[];
   adjustments: AdjustmentLedgerItem[];
+  orderClearingUpdates: Array<{ orderId: string; clearingStatus: ClearingStatus }>;
+  gatewayClearingUpdates: Array<{ settlementId: string; clearingStatus: ClearingStatus }>;
   summary: ReconSummary;
   cutoffIso: string;
 }
@@ -311,6 +414,10 @@ export interface AuditLogEntry {
   action: string;
   target: string;
   details: string;
+  prev_hash?: string;
+  entry_hash?: string;
+  ip_address?: string | null;
+  user_agent?: string | null;
   created_at: string;
 }
 
@@ -320,4 +427,13 @@ export interface AuthUserProfile {
   email: string;
   displayName: string;
   role: UserRole;
+}
+
+export interface InvitedUserItem {
+  id: number;
+  email: string;
+  role: UserRole;
+  invitedBy: string;
+  revokedAt: string | null;
+  createdAt: string;
 }
