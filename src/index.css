@@ -1,25 +1,45 @@
 @import "tailwindcss";
 
-@theme {
-  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
-  --font-sans: "Public Sans", system-ui, -apple-system, sans-serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+:root {
+  --terminal-bg: #050a05;
+  --terminal-surface: #0b140b;
+  --terminal-fg: #33ff66;
+  --terminal-bright: #a6ffbe;
+  --terminal-muted: #1f8a3c;
+  --terminal-warn: #ffb800;
+  --terminal-err: #ff5252;
+  --font-tty: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 @layer base {
-  html {
-    font-family: var(--font-sans);
-    background-color: #f8fafc;
-    color: #0f172a;
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--terminal-bg);
+    color: var(--terminal-fg);
+    font-family: var(--font-tty);
+    font-variant-numeric: tabular-nums;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
-
-  h1, h2, h3, h4 {
-    font-family: var(--font-display);
-  }
 }
 
-.tabular-nums {
-  font-variant-numeric: tabular-nums;
+.tty-scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.tty-scroll::-webkit-scrollbar-track {
+  background: #050a05;
+}
+
+.tty-scroll::-webkit-scrollbar-thumb {
+  background: #175227;
+}
+
+.tty-scroll::-webkit-scrollbar-thumb:hover {
+  background: #23803c;
 }

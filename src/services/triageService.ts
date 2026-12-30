@@ -1,101 +1,72 @@
-import { AiTriageResult, ReconException, ReconRules } from '../types/recon';
-import { formatINR, formatSignedINR, formatTimestampIST } from '../utils/formatters';
+import type { ExceptionItem, GeminiTriageResult } from '../types/recon.ts';
+import { auth } from '../lib/firebase.ts';
+import { formatINR, formatSignedINR } from '../utils/formatters.ts';
 
-/**
- * Builds a strictly read-only deterministic payload from reconEngine outputs
- * to pass to the server-side Gemini triage endpoint.
- * Gemini never computes or modifies any financial figure.
- */
-export function buildDeterministicTriagePayload(
-  exception: ReconException,
-  rules: ReconRules,
-  referenceTimestamp: string
-) {
-  return {
-    exceptionId: exception.id,
-    orderId: exception.orderId,
-    category: exception.category,
-    paymentRail: exception.paymentRail,
-    deterministicReason: exception.deterministicReason,
-    reconciliationCutoffReferenceIST: formatTimestampIST(referenceTimestamp),
-    ageHours: exception.ageHours,
-    activePolicy: {
-      contractedMdrPct: rules.mdrRatesPct[exception.paymentRail],
-      gstOnMdrPct: rules.gstOnMdrPct,
-      roundingToleranceInr: formatINR(rules.roundingTolerancePaise),
-      slaCutoffHours: rules.slaCutoffHours,
-    },
-    merchantRecord: exception.merchantRow
-      ? {
-          merchantTxnId: exception.merchantRow.merchant_txn_id,
-          orderStatus: exception.merchantRow.order_status,
-          txnTimestampIST: formatTimestampIST(exception.merchantRow.txn_timestamp),
-          grossAmountInr: formatINR(exception.merchantRow.gross_amount_paise),
-          refundAmountInr: formatINR(exception.merchantRow.refund_amount_paise),
-          ledgerExpectedNetInr: formatINR(exception.merchantRow.expected_net_paise),
-        }
-      : null,
-    expectedDeterministicFees: exception.expectedCalc
-      ? {
-          contractedMdrPct: exception.expectedCalc.contractedMdrPct,
-          expectedMdrInr: formatINR(exception.expectedCalc.expectedMdrPaise),
-          expectedGstInr: formatINR(exception.expectedCalc.expectedGstPaise),
-          calculatedExpectedNetInr: formatINR(exception.expectedCalc.expectedNetPaise),
-        }
-      : null,
-    gatewayRecords: exception.gatewayRows.map((g) => ({
+export async function requestAiTriage(exception: ExceptionItem): Promise<GeminiTriageResult> {
+  const exceptionDiff = {
+    orderId: exception.order_id,
+    exceptionType: exception.exception_type,
+    gateway: exception.gateway,
+    paymentRail: exception.payment_rail,
+    cardNetwork: exception.card_network,
+    appliedMdrPct: `${(exception.applied_mdr_bps / 100).toFixed(2)}%`,
+    utrNumbers: exception.utr_numbers,
+    slaSeverity: exception.sla_severity,
+    slaHours: exception.sla_hours,
+    expectedMdrInr: formatINR(exception.expected_mdr_paise),
+    expectedGstInr: formatINR(exception.expected_gst_paise),
+    expectedNetInr: formatINR(exception.expected_net_paise),
+    actualMdrInr: formatINR(exception.actual_mdr_paise),
+    actualGstInr: formatINR(exception.actual_gst_paise),
+    gatewayNetSettledInr: formatINR(exception.actual_net_settled_paise),
+    bankCreditedInr: formatINR(exception.bank_credited_paise),
+    feeVarianceInr: formatSignedINR(exception.fee_variance_paise),
+    bankVarianceInr: formatSignedINR(exception.bank_variance_paise),
+    financialVarianceInr: formatSignedINR(exception.financial_variance_paise),
+    exposureInr: formatINR(exception.exposure_paise),
+    deterministicReason: exception.deterministic_reason,
+    merchantRecord: exception.merchant_record,
+    gatewaySettlements: exception.gateway_records.map((g) => ({
       settlementId: g.settlement_id,
-      utrNumber: g.utr_number,
-      settlementDate: g.settlement_date,
-      gatewayStatus: g.gateway_status,
-      grossAmountInr: formatINR(g.gross_amount_paise),
-      refundAmountInr: formatINR(g.refund_amount_paise),
-      mdrChargedInr: formatINR(g.mdr_fee_paise),
-      gstChargedInr: formatINR(g.gst_on_mdr_paise),
+      utr: g.utr_number,
+      entryType: g.entry_type,
       netSettledInr: formatINR(g.net_settled_paise),
+      settlementDate: g.settlement_date,
+      status: g.gateway_status,
+      notes: g.notes,
     })),
-    deterministicVariances: {
-      financialVarianceInr: formatSignedINR(exception.financialVariancePaise),
-      financialVariancePaise: exception.financialVariancePaise,
-      financialExposureInr: formatINR(exception.exposurePaise),
-      pendingSettlementInr: formatINR(exception.pendingSettlementPaise),
-      mdrVarianceInr: formatSignedINR(exception.mdrVariancePaise),
-      gstVarianceInr: formatSignedINR(exception.gstVariancePaise),
-      grossDiffInr: formatSignedINR(exception.grossDiffPaise),
-      refundDiffInr: formatSignedINR(exception.refundDiffPaise),
-    },
+    bankCredits: exception.bank_records.map((b) => ({
+      bankTxnId: b.bank_txn_id,
+      utr: b.utr_number,
+      valueDate: b.value_date,
+      creditInr: formatINR(b.credit_paise),
+      narration: b.narration,
+    })),
   };
-}
 
-/**
- * Calls the server-side /api/triage endpoint for a single deterministic exception.
- * Never imports @google/genai on the client.
- */
-export async function runExceptionTriage(
-  exception: ReconException,
-  rules: ReconRules,
-  referenceTimestamp: string
-): Promise<AiTriageResult> {
-  const payload = buildDeterministicTriagePayload(exception, rules, referenceTimestamp);
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const user = auth.currentUser;
+  if (user) {
+    try {
+      const token = await user.getIdToken();
+      headers['Authorization'] = `Bearer ${token}`;
+    } catch {
+      // Fall back to unauthenticated triage
+    }
+  }
 
-  const response = await fetch('/api/triage', {
+  const res = await fetch('/api/triage', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ exceptionDiff: payload }),
+    headers,
+    body: JSON.stringify({
+      exceptionDiff,
+      exceptionDbId: exception.db_id,
+    }),
   });
 
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(
-      typeof data?.error === 'string'
-        ? data.error
-        : `Triage service returned HTTP ${response.status}.`
-    );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `AI Triage request failed (HTTP ${res.status})`);
   }
-
-  if (!data?.triage) {
-    throw new Error('Malformed triage response from server.');
-  }
-
-  return data.triage as AiTriageResult;
+  return data.triage as GeminiTriageResult;
 }

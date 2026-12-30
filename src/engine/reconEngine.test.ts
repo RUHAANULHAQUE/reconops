@@ -1,99 +1,110 @@
-import test from 'node:test';
+import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_RECON_RULES } from '../types/recon';
 import {
   calculateExpectedFeesPaise,
-  runDeterministicReconciliation,
-} from './reconEngine';
-import { generateRealisticDemoDataset } from './demoDataset';
+  DEFAULT_MDR_RULES,
+  DEFAULT_POLICY_SETTINGS,
+  resolveMdrBps,
+  runThreeWayReconciliation,
+} from './reconEngine.ts';
+import { buildDemoThreeWayDataset } from './demoDataset.ts';
+import { buildTallyXml, buildZohoBooksCsv, buildNetSuiteCsv, buildJiraPayloadJson } from '../utils/erpExporters.ts';
 
-test('integer paise MDR and 18% GST calculation has zero floating-point drift', () => {
-  // Credit Card 1.80% MDR on ₹75,000.00 -> MDR ₹1,350.00, GST ₹243.00, Net ₹73,407.00
-  const cc = calculateExpectedFeesPaise(7_500_000, 0, 'Credit Card', DEFAULT_RECON_RULES);
-  assert.equal(cc.expectedMdrPaise, 135_000);
-  assert.equal(cc.expectedGstPaise, 24_300);
-  assert.equal(cc.expectedNetPaise, 7_340_700);
+describe('ReconOps 3-Way Deterministic Integer-Paise Engine', () => {
+  it('resolves tiered and network-specific effective-dated MDR accurately', () => {
+    // RuPay Debit = 0%
+    assert.equal(resolveMdrBps('Debit Card', 'rupay_debit', 1500000, '2026-12-28', DEFAULT_MDR_RULES), 0);
+    // Visa/MC Debit <= ₹2,000 = 0.40% (40 bps); > ₹2,000 = 0.90% (90 bps)
+    assert.equal(resolveMdrBps('Debit Card', 'visa_mc_domestic', 185000, '2026-12-28', DEFAULT_MDR_RULES), 40);
+    assert.equal(resolveMdrBps('Debit Card', 'visa_mc_domestic', 500000, '2026-12-28', DEFAULT_MDR_RULES), 90);
+    // Corporate Credit Card = 2.50% (250 bps), International = 3.20% (320 bps)
+    assert.equal(resolveMdrBps('Credit Card', 'corporate', 8500000, '2026-12-28', DEFAULT_MDR_RULES), 250);
+    assert.equal(resolveMdrBps('Credit Card', 'international', 4200000, '2026-12-28', DEFAULT_MDR_RULES), 320);
+    // RuPay Credit <= ₹2,000 = 0%, > ₹2,000 = 1.75%
+    assert.equal(resolveMdrBps('Credit Card', 'rupay_credit', 160000, '2026-12-28', DEFAULT_MDR_RULES), 0);
+    assert.equal(resolveMdrBps('Credit Card', 'rupay_credit', 1950000, '2026-12-28', DEFAULT_MDR_RULES), 175);
 
-  // Debit Card 0.90% MDR on ₹48,000.00 -> MDR ₹432.00, GST ₹77.76, Net ₹47,490.24
-  const dc = calculateExpectedFeesPaise(4_800_000, 0, 'Debit Card', DEFAULT_RECON_RULES);
-  assert.equal(dc.expectedMdrPaise, 43_200);
-  assert.equal(dc.expectedGstPaise, 7_776);
-  assert.equal(dc.expectedNetPaise, 4_749_024);
+    const fees = calculateExpectedFeesPaise(
+      2400000,
+      'Credit Card',
+      'visa_mc_domestic',
+      '2026-12-27T10:42:00+05:30',
+      DEFAULT_MDR_RULES,
+      1800,
+    );
+    assert.equal(fees.mdrPaise, 43200);
+    assert.equal(fees.gstPaise, 7776);
+  });
 
-  // UPI 0.00% MDR -> zero fee and zero GST
-  const upi = calculateExpectedFeesPaise(1_999_00, 0, 'UPI', DEFAULT_RECON_RULES);
-  assert.equal(upi.expectedMdrPaise, 0);
-  assert.equal(upi.expectedGstPaise, 0);
-  assert.equal(upi.expectedNetPaise, 199_900);
-});
+  it('detects all 2-way, 3-way bank, and adjustment exception types cleanly on demo dataset', () => {
+    const demo = buildDemoThreeWayDataset();
+    const res = runThreeWayReconciliation(
+      demo.merchantRows,
+      demo.gatewayRows,
+      demo.bankRows,
+      DEFAULT_MDR_RULES,
+      DEFAULT_POLICY_SETTINGS,
+      demo.cutoffIso,
+    );
 
-test('preloaded demo dataset classifies exact counts across all 6 exception types and 33 clean matches', () => {
-  const demo = generateRealisticDemoDataset();
-  const result = runDeterministicReconciliation(
-    demo.merchantRows,
-    demo.gatewayRows,
-    DEFAULT_RECON_RULES,
-    demo.referenceTimestamp
-  );
+    assert.equal(res.matched.length, 30);
+    assert.equal(res.summary.threeWayVerifiedCount, 30);
+    assert.equal(res.adjustments.length, 5); // instant refund fee, reserve release, TDS 194O, chargeback debit, excessive reserve hold
 
-  assert.equal(result.summary.matchedCount, 33);
-  assert.equal(result.summary.totalExceptionsCount, 15);
+    const byType = new Map(res.summary.byCategory.map((c) => [c.type, c.count]));
+    assert.equal(byType.get('MISSING_IN_GATEWAY'), 2);
+    assert.equal(byType.get('ORPHAN_IN_GATEWAY'), 1);
+    assert.equal(byType.get('DUPLICATE_DEBIT'), 1);
+    assert.equal(byType.get('AMOUNT_MISMATCH'), 1);
+    assert.equal(byType.get('FEE_OR_GST_VARIANCE'), 2);
+    assert.equal(byType.get('TIMING_CUTOFF_DELAY'), 1);
+    assert.equal(byType.get('BANK_CREDIT_MISSING'), 2);
+    assert.equal(byType.get('BANK_AMOUNT_MISMATCH'), 1);
+    assert.equal(byType.get('UNMATCHED_BANK_CREDIT'), 1);
+    assert.equal(byType.get('CHARGEBACK_DISPUTE'), 1);
+    assert.equal(byType.get('RESERVE_OR_TDS_VARIANCE'), 1);
+  });
 
-  const countByCat = new Map(
-    result.categoryBreakdown.map((c) => [c.category, c.count])
-  );
-  assert.equal(countByCat.get('MISSING_IN_GATEWAY'), 3);
-  assert.equal(countByCat.get('ORPHAN_IN_GATEWAY'), 2);
-  assert.equal(countByCat.get('DUPLICATE_DEBIT'), 2);
-  assert.equal(countByCat.get('AMOUNT_MISMATCH'), 3);
-  assert.equal(countByCat.get('FEE_OR_GST_VARIANCE'), 3);
-  assert.equal(countByCat.get('TIMING_CUTOFF_DELAY'), 2);
+  it('dynamically reclassifies MISSING_IN_GATEWAY to TIMING_CUTOFF_DELAY when SLA window expands to 48h', () => {
+    const demo = buildDemoThreeWayDataset();
+    const res48 = runThreeWayReconciliation(
+      demo.merchantRows,
+      demo.gatewayRows,
+      demo.bankRows,
+      DEFAULT_MDR_RULES,
+      { ...DEFAULT_POLICY_SETTINGS, slaCutoffHours: 48 },
+      demo.cutoffIso,
+    );
+    const byType = new Map(res48.summary.byCategory.map((c) => [c.type, c.count]));
+    assert.equal(byType.get('MISSING_IN_GATEWAY'), 1);
+    assert.equal(byType.get('TIMING_CUTOFF_DELAY'), 2);
+  });
 
-  // TIMING_CUTOFF_DELAY must have 0 financial exposure (timing monitor only)
-  const timingSummary = result.categoryBreakdown.find(
-    (c) => c.category === 'TIMING_CUTOFF_DELAY'
-  );
-  assert.ok(timingSummary);
-  assert.equal(timingSummary.exposurePaise, 0);
-  assert.ok(timingSummary.pendingPaise > 0);
-});
+  it('generates balanced Tally XML, Zoho Books CSV, NetSuite CSV, and Jira JSON payloads', () => {
+    const demo = buildDemoThreeWayDataset();
+    const res = runThreeWayReconciliation(
+      demo.merchantRows,
+      demo.gatewayRows,
+      demo.bankRows,
+      DEFAULT_MDR_RULES,
+      DEFAULT_POLICY_SETTINGS,
+      demo.cutoffIso,
+    );
 
-test('updating SLA cutoff rule from 24h to 48h dynamically reclassifies 37.8h aging order', () => {
-  const demo = generateRealisticDemoDataset();
-  const rules48h = { ...DEFAULT_RECON_RULES, slaCutoffHours: 48 };
-  const result = runDeterministicReconciliation(
-    demo.merchantRows,
-    demo.gatewayRows,
-    rules48h,
-    demo.referenceTimestamp
-  );
+    const tally = buildTallyXml(demo.batchCode, res.matched, res.adjustments);
+    assert.ok(tally.includes('<ENVELOPE>'));
+    assert.ok(tally.includes('Input CGST @ 9%'));
+    assert.ok(tally.includes('Input SGST @ 9%'));
 
-  const countByCat = new Map(
-    result.categoryBreakdown.map((c) => [c.category, c.count])
-  );
-  assert.equal(countByCat.get('MISSING_IN_GATEWAY'), 2);
-  assert.equal(countByCat.get('TIMING_CUTOFF_DELAY'), 3);
-});
+    const zoho = buildZohoBooksCsv(demo.batchCode, res.matched, res.adjustments);
+    assert.ok(zoho.includes('Journal Date,Reference Number'));
+    assert.ok(zoho.includes('TDS Receivable u/s 194O'));
 
-test('changing Credit Card MDR rate triggers fee variances deterministically', () => {
-  const demo = generateRealisticDemoDataset();
-  const alteredRules = {
-    ...DEFAULT_RECON_RULES,
-    mdrRatesPct: {
-      ...DEFAULT_RECON_RULES.mdrRatesPct,
-      'Credit Card': 2.0,
-    },
-  };
-  const result = runDeterministicReconciliation(
-    demo.merchantRows,
-    demo.gatewayRows,
-    alteredRules,
-    demo.referenceTimestamp
-  );
+    const ns = buildNetSuiteCsv(demo.batchCode, res.matched, res.adjustments);
+    assert.ok(ns.includes('External ID,TranDate,Subsidiary'));
 
-  // Previously clean Credit Card orders (9 rows) now show FEE_OR_GST_VARIANCE
-  assert.equal(result.summary.matchedCount, 24);
-  const feeCount =
-    result.categoryBreakdown.find((c) => c.category === 'FEE_OR_GST_VARIANCE')?.count ?? 0;
-  assert.equal(feeCount, 12);
+    const jira = JSON.parse(buildJiraPayloadJson(res.exceptions[0]));
+    assert.equal(jira.fields.project.key, 'PAYOPS');
+    assert.ok(jira.fields.summary.includes(res.exceptions[0].order_id));
+  });
 });

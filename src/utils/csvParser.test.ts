@@ -1,53 +1,53 @@
-import test from 'node:test';
+import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  parseCSVText,
-  parseGatewaySettlementCSV,
-  parseMerchantLedgerCSV,
-  serializeGatewaySettlementCSV,
-  serializeMerchantLedgerCSV,
-} from './csvParser';
-import { generateRealisticDemoDataset } from '../engine/demoDataset';
+  detectCsvSource,
+  parseBankStatementCsv,
+  parseGatewayCsv,
+  parseMerchantCsv,
+} from './csvParser.ts';
+import { generateGatewayNativeCsv } from '../engine/demoDataset.ts';
+import { autocompleteInput, parseCommandLine } from '../terminal/commandParser.ts';
 
-test('parseCSVText handles quoted fields, embedded commas, and escaped quotes', () => {
-  const csv = [
-    'col_a,col_b,col_c',
-    '"ORD-1","Credit Card, Domestic","Note ""verified"""',
-    'ORD-2,UPI,Plain',
-  ].join('\r\n');
+describe('Multi-Gateway CSV Adapters & POSIX Command Parser', () => {
+  it('auto-detects and parses native Razorpay, Cashfree, PayU, and BillDesk CSV schemas', () => {
+    for (const gw of ['razorpay', 'cashfree', 'payu', 'billdesk'] as const) {
+      const csv = generateGatewayNativeCsv(gw);
+      const parsed = parseGatewayCsv(csv, gw);
+      assert.ok(parsed.rows.length > 0, `expected rows for ${gw}`);
+      assert.equal(parsed.errors.length, 0);
+      const detected = detectCsvSource(parsed.headers);
+      assert.equal(detected.sourceKind, 'gateway');
+      assert.equal(detected.gateway, gw);
+    }
+  });
 
-  const rows = parseCSVText(csv);
-  assert.equal(rows.length, 3);
-  assert.deepEqual(rows[1], ['ORD-1', 'Credit Card, Domestic', 'Note "verified"']);
-  assert.deepEqual(rows[2], ['ORD-2', 'UPI', 'Plain']);
-});
+  it('parses bank statement CSV and merchant CSV into exact integer paise', () => {
+    const bankCsv =
+      'bank_txn_id,value_date,utr_number,credit_inr,debit_inr,narration,bank_account\nBNK-1,2026-12-29,HDFCR5202612290001,12345.67,0.00,"NEFT RAZORPAY",HDFC-CA-1';
+    const bRes = parseBankStatementCsv(bankCsv);
+    assert.equal(bRes.rows.length, 1);
+    assert.equal(bRes.rows[0].credit_paise, 1234567);
+    assert.equal(detectCsvSource(bRes.headers).sourceKind, 'bank');
 
-test('merchant and gateway CSV round-trip serialization preserves exact paise values', () => {
-  const demo = generateRealisticDemoDataset();
-  const merchantCsv = serializeMerchantLedgerCSV(demo.merchantRows);
-  const parsedMerchant = parseMerchantLedgerCSV(merchantCsv);
+    const merchCsv =
+      'order_id,merchant_txn_id,gateway,payment_rail,card_network,gross_amount_inr,refund_amount_inr,expected_net_inr,txn_timestamp,order_status\nORD-1,MTX-1,razorpay,Credit Card,corporate,10000.00,0.00,9705.00,2026-12-28T10:00:00+05:30,CAPTURED';
+    const mRes = parseMerchantCsv(merchCsv);
+    assert.equal(mRes.rows.length, 1);
+    assert.equal(mRes.rows[0].gross_amount_paise, 1000000);
+    assert.equal(mRes.rows[0].card_network, 'corporate');
+  });
 
-  assert.equal(parsedMerchant.length, demo.merchantRows.length);
-  for (let i = 0; i < demo.merchantRows.length; i++) {
-    assert.equal(parsedMerchant[i].order_id, demo.merchantRows[i].order_id);
-    assert.equal(parsedMerchant[i].gross_amount_paise, demo.merchantRows[i].gross_amount_paise);
-    assert.equal(parsedMerchant[i].expected_net_paise, demo.merchantRows[i].expected_net_paise);
-  }
+  it('tokenizes quoted flags and autocompletes commands and order IDs', () => {
+    const parsed = parseCommandLine(
+      'writeoff request ORD-2612-9301 --note "Bank UTR missing after T+3 follow-up" --break-glass',
+    );
+    assert.equal(parsed.cmd, 'writeoff');
+    assert.deepEqual(parsed.args, ['request', 'ORD-2612-9301']);
+    assert.equal(parsed.flags['note'], 'Bank UTR missing after T+3 follow-up');
+    assert.equal(parsed.flags['break-glass'], true);
 
-  const gatewayCsv = serializeGatewaySettlementCSV(demo.gatewayRows);
-  const parsedGateway = parseGatewaySettlementCSV(gatewayCsv);
-
-  assert.equal(parsedGateway.length, demo.gatewayRows.length);
-  for (let i = 0; i < demo.gatewayRows.length; i++) {
-    assert.equal(parsedGateway[i].settlement_id, demo.gatewayRows[i].settlement_id);
-    assert.equal(parsedGateway[i].gst_on_mdr_paise, demo.gatewayRows[i].gst_on_mdr_paise);
-    assert.equal(parsedGateway[i].net_settled_paise, demo.gatewayRows[i].net_settled_paise);
-  }
-});
-
-test('parseMerchantLedgerCSV rejects missing required headers cleanly', () => {
-  assert.throws(
-    () => parseMerchantLedgerCSV('order_id,payment_rail\nORD-1,UPI'),
-    /missing required columns/i
-  );
+    const ac = autocompleteInput('inspect ORD-2612-930', ['ORD-2612-9301', 'ORD-2612-8801']);
+    assert.equal(ac.completed, 'inspect ORD-2612-9301 ');
+  });
 });

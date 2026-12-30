@@ -1,697 +1,665 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
-import { Menu, RotateCcw } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged } from 'firebase/auth';
+import { auth, authFetch, logOut, signInWithGoogle } from './lib/firebase.ts';
+import { buildDemoThreeWayDataset } from './engine/demoDataset.ts';
 import {
-  AiTriageResult,
-  AuditActionType,
-  AuditLogEntry,
-  DEFAULT_RECON_RULES,
-  ExceptionCategory,
-  ExceptionWorkflowState,
-  GatewaySettlementRow,
-  MerchantLedgerRow,
-  NavView,
-  PAYMENT_RAILS,
-  ReconException,
-  ReconRules,
-  WorkflowStatus,
-} from './types/recon';
-import { generateRealisticDemoDataset } from './engine/demoDataset';
+  DEFAULT_MDR_RULES,
+  DEFAULT_POLICY_SETTINGS,
+  runThreeWayReconciliation,
+} from './engine/reconEngine.ts';
 import {
-  deriveReferenceTimestamp,
-  runDeterministicReconciliation,
-} from './engine/reconEngine';
+  detectCsvSource,
+  parseBankStatementCsv,
+  parseCsvMatrix,
+  parseGatewayCsv,
+  parseMerchantCsv,
+} from './utils/csvParser.ts';
+import { evaluateSlaRemaining, formatAsciiTable } from './utils/asciiTable.ts';
+import { formatINR, formatTimestampIST } from './utils/formatters.ts';
+import { autocompleteInput } from './terminal/commandParser.ts';
 import {
-  buildExceptionReportCSV,
-  buildExecutiveSummaryMarkdown,
-  parseGatewaySettlementCSV,
-  parseMerchantLedgerCSV,
-  serializeGatewaySettlementCSV,
-  serializeMerchantLedgerCSV,
-  triggerFileDownload,
-} from './utils/csvParser';
-import { formatINR, formatPct } from './utils/formatters';
-import { runExceptionTriage } from './services/triageService';
-import { Sidebar } from './components/Sidebar';
-import { OverviewView } from './components/OverviewView';
-import { IngestionRulesView } from './components/IngestionRulesView';
-import {
-  ExceptionQueueView,
-  QueueFilters,
-} from './components/ExceptionQueueView';
-import { TriageDrawer } from './components/TriageDrawer';
-import { MatchedLedgerView } from './components/MatchedLedgerView';
-import { AuditExportsView } from './components/AuditExportsView';
+  executeTerminalCommand,
+  persistAndReconcile,
+  refreshCloudState,
+} from './terminal/commandExecutor.ts';
+import type {
+  IngestRequest,
+  MappingWizardState,
+  TerminalActions,
+  TerminalLine,
+  TerminalSessionState,
+  TerminalTone,
+} from './terminal/types.ts';
+import type { AuthUserProfile } from './types/recon.ts';
 
-const ACTOR = 'Ops Analyst';
-
-const VIEW_TITLES: Record<NavView, string> = {
-  overview: 'Overview & KPIs',
-  ingestion: 'Data Ingestion & Rules',
-  queue: 'Exception Triage Queue',
-  ledger: 'Matched Ledger',
-  audit: 'Audit Log & Exports',
-};
-
-function makeAuditId(): string {
-  return `AUD-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+function buildInitialSession(): TerminalSessionState {
+  const demo = buildDemoThreeWayDataset();
+  const recon = runThreeWayReconciliation(
+    demo.merchantRows,
+    demo.gatewayRows,
+    demo.bankRows,
+    DEFAULT_MDR_RULES,
+    DEFAULT_POLICY_SETTINGS,
+    demo.cutoffIso,
+  );
+  return {
+    user: null,
+    batchId: null,
+    batchCode: demo.batchCode,
+    batchLabel: demo.label,
+    cutoffIso: demo.cutoffIso,
+    policy: { ...DEFAULT_POLICY_SETTINGS },
+    rules: [...DEFAULT_MDR_RULES],
+    mappings: [],
+    merchantRows: demo.merchantRows,
+    gatewayRows: demo.gatewayRows,
+    bankRows: demo.bankRows,
+    recon,
+    approvals: [],
+    localAudit: [
+      {
+        id: 1,
+        batch_id: null,
+        actor_email: 'system@tty1',
+        actor_role: 'system',
+        action: 'DEMO_PRELOADED',
+        target: demo.batchCode,
+        details: `3-Way multi-gateway batch ready (${recon.matched.length} 3-way matched, ${recon.exceptions.length} exceptions, ${recon.adjustments.length} adjustments)`,
+        created_at: new Date().toISOString(),
+      },
+    ],
+  };
 }
 
+let lineSeq = 1;
+function makeLines(items: Array<{ text: string; tone?: TerminalTone }>): TerminalLine[] {
+  return items.map((item) => ({
+    id: `ln-${lineSeq++}`,
+    text: item.text,
+    tone: item.tone ?? 'normal',
+  }));
+}
+
+function getBootBanner(state: TerminalSessionState): TerminalLine[] {
+  const s = state.recon?.summary;
+  return makeLines([
+    { text: 'RECONOPS-TTY (Linux 6.8.0-finops x86_64) tty1', tone: 'bright' },
+    {
+      text: 'Deterministic Integer-Paise 3-Way INR Payment Reconciliation Engine (Merchant <-> Gateway <-> Bank)',
+      tone: 'normal',
+    },
+    {
+      text: '----------------------------------------------------------------------------------------------------',
+      tone: 'muted',
+    },
+    {
+      text: `Active Batch : ${state.batchCode} | ${state.batchLabel}`,
+      tone: 'normal',
+    },
+    {
+      text: s
+        ? `3-Way Status : ${s.threeWayVerifiedCount}/${s.totalMerchantOrders} verified (${s.threeWayRatePct.toFixed(1)}%) | Open Exceptions: ${s.openExceptionsCount} (P0/P1: ${s.p0HighCount}) | Exposure: ${formatINR(s.grossExposurePaise)}`
+        : '3-Way Status : No batch loaded',
+      tone: 'bright',
+    },
+    {
+      text: 'Storage Mode : LOCAL_SANDBOX (run `login` to authenticate with Google & sync Cloud SQL PostgreSQL)',
+      tone: 'warn',
+    },
+    {
+      text: 'Quick Start  : `help` | `summary` | `exceptions` | `inspect ORD-2612-9301` | `sla --watch` | `triage ORD-2612-9301` | `export tally`',
+      tone: 'muted',
+    },
+    {
+      text: 'CSV Drop     : Drag-and-drop any Merchant, Gateway (Razorpay/Cashfree/PayU/BillDesk/Paytm), or Bank CSV anywhere on this console.',
+      tone: 'muted',
+    },
+    { text: '', tone: 'normal' },
+  ]);
+}
+
+const TONE_CLASS: Record<TerminalTone, string> = {
+  normal: 'text-[#33ff66]',
+  bright: 'text-[#a6ffbe] font-semibold',
+  muted: 'text-[#1f8a3c]',
+  warn: 'text-[#ffb800]',
+  error: 'text-[#ff5252]',
+  prompt: 'text-[#a6ffbe]',
+};
+
 export default function App() {
-  // Auto-load realistic demo dataset synchronously on initial render for zero empty-state friction
-  const initialDemo = useMemo(() => generateRealisticDemoDataset(), []);
+  const initialSession = useMemo(() => buildInitialSession(), []);
+  const [session, setSession] = useState<TerminalSessionState>(initialSession);
+  const sessionRef = useRef<TerminalSessionState>(initialSession);
+  sessionRef.current = session;
 
-  const [activeView, setActiveView] = useState<NavView>('overview');
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [lines, setLines] = useState<TerminalLine[]>(() => getBootBanner(initialSession));
+  const [input, setInput] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [history, setHistory] = useState<string[]>([]);
+  const historyRef = useRef<string[]>([]);
+  historyRef.current = history;
+  const [historyIdx, setHistoryIdx] = useState<number>(-1);
+  const [tabHint, setTabHint] = useState<string>('');
+  const [dragging, setDragging] = useState(false);
+  const [watchSla, setWatchSla] = useState(false);
+  const [watchTick, setWatchTick] = useState(() => Date.now());
+  const [wizard, setWizard] = useState<MappingWizardState | null>(null);
 
-  const [datasetName, setDatasetName] = useState<string>(initialDemo.name);
-  const [merchantRows, setMerchantRows] = useState<MerchantLedgerRow[]>(
-    initialDemo.merchantRows
-  );
-  const [gatewayRows, setGatewayRows] = useState<GatewaySettlementRow[]>(
-    initialDemo.gatewayRows
-  );
-  const [referenceTimestamp, setReferenceTimestamp] = useState<string>(
-    initialDemo.referenceTimestamp
-  );
-  const [rules, setRules] = useState<ReconRules>(DEFAULT_RECON_RULES);
+  const pendingIngestRef = useRef<IngestRequest | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
 
-  const [workflowMap, setWorkflowMap] = useState<
-    Record<string, ExceptionWorkflowState>
-  >({});
-  const [triageMap, setTriageMap] = useState<Record<string, AiTriageResult>>({});
-  const [selectedExceptionId, setSelectedExceptionId] = useState<string | null>(
-    null
-  );
+  const print = useCallback((textOrLines: string | string[], tone: TerminalTone = 'normal') => {
+    const arr = Array.isArray(textOrLines) ? textOrLines : [textOrLines];
+    setLines((prev) => [
+      ...prev.slice(-1500),
+      ...makeLines(arr.map((t) => ({ text: t, tone }))),
+    ]);
+  }, []);
 
-  const [queueFilters, setQueueFilters] = useState<QueueFilters>({
-    search: '',
-    category: 'ALL',
-    rail: 'ALL',
-    status: 'ALL',
-    minExposureInr: '',
-  });
+  const printTyped = useCallback((items: Array<{ text: string; tone?: TerminalTone }>) => {
+    setLines((prev) => [...prev.slice(-1500), ...makeLines(items)]);
+  }, []);
 
-  const [uploadError, setUploadError] = useState<string | null>(null);
-  const [uploadSuccess, setUploadSuccess] = useState<string | null>(null);
+  const clear = useCallback(() => {
+    setLines([]);
+  }, []);
 
-  const [triageLoadingId, setTriageLoadingId] = useState<string | null>(null);
-  const [triageErrorMap, setTriageErrorMap] = useState<Record<string, string>>(
-    {}
-  );
-
-  const batchAbortRef = useRef(false);
-  const [batchState, setBatchState] = useState<{
-    running: boolean;
-    completed: number;
-    total: number;
-    failed: number;
-    lastError: string | null;
-  }>({
-    running: false,
-    completed: 0,
-    total: 0,
-    failed: 0,
-    lastError: null,
-  });
-
-  // Deterministic reconciliation computed strictly in pure TypeScript integer-paise engine
-  const recon = useMemo(
-    () =>
-      runDeterministicReconciliation(
-        merchantRows,
-        gatewayRows,
-        rules,
-        referenceTimestamp
-      ),
-    [merchantRows, gatewayRows, rules, referenceTimestamp]
-  );
-
-  // Initialize append-only Audit Log with initial dataset load & reconciliation run
-  const [auditLog, setAuditLog] = useState<AuditLogEntry[]>(() => {
-    const initialRecon = runDeterministicReconciliation(
-      initialDemo.merchantRows,
-      initialDemo.gatewayRows,
-      DEFAULT_RECON_RULES,
-      initialDemo.referenceTimestamp
-    );
-    const nowIso = new Date().toISOString();
-    return [
-      {
-        id: 'AUD-INIT-02',
-        timestamp: nowIso,
-        actor: ACTOR,
-        actionType: 'RECON_EXECUTED',
-        summary: `Deterministic reconciliation completed (${initialRecon.summary.matchedCount} matched, ${initialRecon.summary.totalExceptionsCount} exceptions)`,
-        details: `Auto-Match: ${formatPct(initialRecon.summary.autoMatchRatePct, 1)} | Gross Exposure: ${formatINR(initialRecon.summary.totalFinancialExposurePaise)} | SLA Cutoff: ${DEFAULT_RECON_RULES.slaCutoffHours}h`,
-      },
-      {
-        id: 'AUD-INIT-01',
-        timestamp: nowIso,
-        actor: ACTOR,
-        actionType: 'DATASET_LOADED',
-        summary: `Preloaded realistic demo dataset (${initialDemo.merchantRows.length} merchant rows, ${initialDemo.gatewayRows.length} gateway rows)`,
-        details: initialDemo.name,
-      },
-    ];
-  });
-
-  const appendAudit = useCallback(
-    (
-      actionType: AuditActionType,
-      summary: string,
-      details: string,
-      orderId?: string
-    ) => {
-      const entry: AuditLogEntry = {
-        id: makeAuditId(),
-        timestamp: new Date().toISOString(),
-        actor: ACTOR,
-        actionType,
-        summary,
-        details,
-        orderId,
-      };
-      setAuditLog((prev) => [entry, ...prev]);
-    },
-    []
-  );
-
-  const openExceptionsCount = useMemo(() => {
-    return recon.exceptions.filter((ex) => {
-      const st = workflowMap[ex.id]?.status ?? 'Open';
-      return st !== 'Resolved' && st !== 'Written Off';
-    }).length;
-  }, [recon.exceptions, workflowMap]);
-
-  const selectedException = useMemo(
-    () => recon.exceptions.find((e) => e.id === selectedExceptionId) ?? null,
-    [recon.exceptions, selectedExceptionId]
-  );
-
-  // Handlers
-  const handleLoadDemoDataset = useCallback(() => {
-    const demo = generateRealisticDemoDataset();
-    const nextRecon = runDeterministicReconciliation(
-      demo.merchantRows,
-      demo.gatewayRows,
-      rules,
-      demo.referenceTimestamp
-    );
-    setMerchantRows(demo.merchantRows);
-    setGatewayRows(demo.gatewayRows);
-    setReferenceTimestamp(demo.referenceTimestamp);
-    setDatasetName(demo.name);
-    setWorkflowMap({});
-    setTriageMap({});
-    setTriageErrorMap({});
-    setSelectedExceptionId(null);
-    setUploadError(null);
-    setUploadSuccess(
-      `Loaded realistic demo dataset (${demo.merchantRows.length} merchant orders, ${demo.gatewayRows.length} gateway rows).`
-    );
-
-    appendAudit(
-      'DATASET_LOADED',
-      `Loaded realistic demo dataset (${demo.merchantRows.length} merchant, ${demo.gatewayRows.length} gateway)`,
-      demo.name
-    );
-    appendAudit(
-      'RECON_EXECUTED',
-      `Reconciliation executed (${nextRecon.summary.matchedCount} matched, ${nextRecon.summary.totalExceptionsCount} exceptions)`,
-      `Auto-Match: ${formatPct(nextRecon.summary.autoMatchRatePct, 1)} | Gross Exposure: ${formatINR(nextRecon.summary.totalFinancialExposurePaise)}`
-    );
-  }, [rules, appendAudit]);
-
-  const handleUploadMerchantCSV = useCallback(
-    (csvText: string, filename: string) => {
-      setUploadError(null);
-      setUploadSuccess(null);
-      try {
-        const parsed = parseMerchantLedgerCSV(csvText);
-        const nextRef = deriveReferenceTimestamp(parsed, gatewayRows);
-        const nextRecon = runDeterministicReconciliation(
-          parsed,
-          gatewayRows,
-          rules,
-          nextRef
-        );
-        setMerchantRows(parsed);
-        setReferenceTimestamp(nextRef);
-        setDatasetName(`Custom Upload (${filename})`);
-        setWorkflowMap({});
-        setTriageMap({});
-        setSelectedExceptionId(null);
-        setUploadSuccess(
-          `Ingested ${parsed.length} merchant ledger rows from ${filename}. Reconciliation updated.`
-        );
-
-        appendAudit(
-          'DATASET_LOADED',
-          `Uploaded Merchant Order Ledger (${parsed.length} rows)`,
-          `File: ${filename}`
-        );
-        appendAudit(
-          'RECON_EXECUTED',
-          `Reconciliation executed (${nextRecon.summary.matchedCount} matched, ${nextRecon.summary.totalExceptionsCount} exceptions)`,
-          `Auto-Match: ${formatPct(nextRecon.summary.autoMatchRatePct, 1)} | Gross Exposure: ${formatINR(nextRecon.summary.totalFinancialExposurePaise)}`
-        );
-      } catch (err) {
-        setUploadError(
-          err instanceof Error
-            ? `Merchant CSV Error: ${err.message}`
-            : 'Failed to parse merchant CSV file.'
-        );
-      }
-    },
-    [gatewayRows, rules, appendAudit]
-  );
-
-  const handleUploadGatewayCSV = useCallback(
-    (csvText: string, filename: string) => {
-      setUploadError(null);
-      setUploadSuccess(null);
-      try {
-        const parsed = parseGatewaySettlementCSV(csvText);
-        const nextRef = deriveReferenceTimestamp(merchantRows, parsed);
-        const nextRecon = runDeterministicReconciliation(
-          merchantRows,
-          parsed,
-          rules,
-          nextRef
-        );
-        setGatewayRows(parsed);
-        setReferenceTimestamp(nextRef);
-        setDatasetName(`Custom Upload (${filename})`);
-        setWorkflowMap({});
-        setTriageMap({});
-        setSelectedExceptionId(null);
-        setUploadSuccess(
-          `Ingested ${parsed.length} gateway settlement rows from ${filename}. Reconciliation updated.`
-        );
-
-        appendAudit(
-          'DATASET_LOADED',
-          `Uploaded Gateway Settlement Report (${parsed.length} rows)`,
-          `File: ${filename}`
-        );
-        appendAudit(
-          'RECON_EXECUTED',
-          `Reconciliation executed (${nextRecon.summary.matchedCount} matched, ${nextRecon.summary.totalExceptionsCount} exceptions)`,
-          `Auto-Match: ${formatPct(nextRecon.summary.autoMatchRatePct, 1)} | Gross Exposure: ${formatINR(nextRecon.summary.totalFinancialExposurePaise)}`
-        );
-      } catch (err) {
-        setUploadError(
-          err instanceof Error
-            ? `Gateway CSV Error: ${err.message}`
-            : 'Failed to parse gateway settlement CSV file.'
-        );
-      }
-    },
-    [merchantRows, rules, appendAudit]
-  );
-
-  const handleSaveRules = useCallback(
-    (nextRules: ReconRules) => {
-      const diffs: string[] = [];
-      for (const rail of PAYMENT_RAILS) {
-        if (rules.mdrRatesPct[rail] !== nextRules.mdrRatesPct[rail]) {
-          diffs.push(
-            `${rail} MDR: ${rules.mdrRatesPct[rail].toFixed(2)}% → ${nextRules.mdrRatesPct[rail].toFixed(2)}%`
-          );
-        }
-      }
-      if (rules.gstOnMdrPct !== nextRules.gstOnMdrPct) {
-        diffs.push(
-          `GST on MDR: ${rules.gstOnMdrPct.toFixed(1)}% → ${nextRules.gstOnMdrPct.toFixed(1)}%`
-        );
-      }
-      if (rules.roundingTolerancePaise !== nextRules.roundingTolerancePaise) {
-        diffs.push(
-          `Rounding Tolerance: ${formatINR(rules.roundingTolerancePaise)} → ${formatINR(nextRules.roundingTolerancePaise)}`
-        );
-      }
-      if (rules.slaCutoffHours !== nextRules.slaCutoffHours) {
-        diffs.push(
-          `SLA Cutoff: ${rules.slaCutoffHours}h → ${nextRules.slaCutoffHours}h`
-        );
-      }
-
-      setRules(nextRules);
-      const nextRecon = runDeterministicReconciliation(
-        merchantRows,
-        gatewayRows,
-        nextRules,
-        referenceTimestamp
-      );
-
-      appendAudit(
-        'RULE_UPDATED',
-        diffs.length > 0
-          ? `Updated ${diffs.length} reconciliation policy parameter${diffs.length === 1 ? '' : 's'}`
-          : 'Re-saved reconciliation policy rules (no parameter delta)',
-        diffs.length > 0 ? diffs.join(' | ') : 'Policy confirmed unchanged'
-      );
-      appendAudit(
-        'RECON_EXECUTED',
-        `Policy re-run completed (${nextRecon.summary.matchedCount} matched, ${nextRecon.summary.totalExceptionsCount} exceptions)`,
-        `Auto-Match: ${formatPct(nextRecon.summary.autoMatchRatePct, 1)} | Gross Exposure: ${formatINR(nextRecon.summary.totalFinancialExposurePaise)}`
-      );
-    },
-    [rules, merchantRows, gatewayRows, referenceTimestamp, appendAudit]
-  );
-
-  const handleUpdateStatus = useCallback(
-    (exceptionId: string, nextStatus: WorkflowStatus, resolutionNote: string) => {
-      const prevStatus = workflowMap[exceptionId]?.status ?? 'Open';
-      const targetEx = recon.exceptions.find((e) => e.id === exceptionId);
-      setWorkflowMap((prev) => ({
-        ...prev,
-        [exceptionId]: {
-          status: nextStatus,
-          resolutionNote,
-          updatedAt: new Date().toISOString(),
-          updatedBy: ACTOR,
-        },
-      }));
-
-      appendAudit(
-        'STATUS_TRANSITION',
-        `${targetEx?.orderId ?? exceptionId}: ${prevStatus} → ${nextStatus}`,
-        resolutionNote ? `Note: ${resolutionNote}` : 'Status updated without note',
-        targetEx?.orderId
-      );
-    },
-    [workflowMap, recon.exceptions, appendAudit]
-  );
-
-  const handleRunSingleTriage = useCallback(
-    async (exception: ReconException) => {
-      setTriageLoadingId(exception.id);
-      setTriageErrorMap((prev) => {
-        const next = { ...prev };
-        delete next[exception.id];
+  const updateState = useCallback(
+    (updater: (prev: TerminalSessionState) => TerminalSessionState) => {
+      setSession((prev) => {
+        const next = updater(prev);
+        sessionRef.current = next;
         return next;
       });
-      try {
-        const result = await runExceptionTriage(
-          exception,
-          rules,
-          recon.referenceTimestamp
-        );
-        setTriageMap((prev) => ({ ...prev, [exception.id]: result }));
-        appendAudit(
-          'AI_TRIAGE_RUN',
-          `AI Triage completed for ${exception.orderId} (${result.severity})`,
-          `Owner: ${result.owner_team} | SLA: ${result.sla_hours}h | Ticket: ${result.ops_ticket_title}`,
-          exception.orderId
-        );
-      } catch (err) {
-        const message =
-          err instanceof Error ? err.message : 'Failed to reach AI triage service.';
-        setTriageErrorMap((prev) => ({ ...prev, [exception.id]: message }));
-      } finally {
-        setTriageLoadingId((cur) => (cur === exception.id ? null : cur));
-      }
     },
-    [rules, recon.referenceTimestamp, appendAudit]
+    [],
   );
 
-  const handleBatchTriageOpen = useCallback(async () => {
-    const openRows = recon.exceptions.filter((ex) => {
-      const st = workflowMap[ex.id]?.status ?? 'Open';
-      return st !== 'Resolved' && st !== 'Written Off';
-    });
-    const untriagedOpen = openRows.filter((ex) => !triageMap[ex.id]);
-    const targets = untriagedOpen.length > 0 ? untriagedOpen : openRows;
-    if (targets.length === 0) return;
+  const downloadFile = useCallback(
+    (filename: string, content: string, mimeType = 'text/plain;charset=utf-8') => {
+      const blob = new Blob([content], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    },
+    [],
+  );
 
-    batchAbortRef.current = false;
-    setBatchState({
-      running: true,
-      completed: 0,
-      total: targets.length,
-      failed: 0,
-      lastError: null,
-    });
+  const syncAuthProfile = useCallback(async (): Promise<AuthUserProfile | null> => {
+    const res = await authFetch('/api/auth/me');
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Auth sync failed (HTTP ${res.status})`);
+    }
+    const profile = data.user as AuthUserProfile;
+    updateState((prev) => ({ ...prev, user: profile }));
+    return profile;
+  }, [updateState]);
 
-    let completed = 0;
-    let failed = 0;
-    let lastError: string | null = null;
+  const actionsRef = useRef<TerminalActions | null>(null);
+  const actions: TerminalActions = useMemo(
+    () => ({
+      print,
+      printTyped,
+      clear,
+      setState: updateState,
+      getState: () => sessionRef.current,
+      getHistory: () => historyRef.current,
+      triggerLogin: async () => {
+        await signInWithGoogle();
+        return await syncAuthProfile();
+      },
+      triggerLogout: async () => {
+        await logOut();
+        updateState((prev) => ({ ...prev, user: null, batchId: null }));
+      },
+      triggerFilePicker: (req: IngestRequest) => {
+        pendingIngestRef.current = req;
+        fileInputRef.current?.click();
+      },
+      downloadFile,
+      startWatchSla: () => {
+        setWatchTick(Date.now());
+        setWatchSla(true);
+      },
+      startMappingWizard: (w: MappingWizardState) => {
+        setWizard(w);
+      },
+    }),
+    [clear, downloadFile, print, printTyped, syncAuthProfile, updateState],
+  );
+  actionsRef.current = actions;
 
-    for (const ex of targets) {
-      if (batchAbortRef.current) break;
+  // Auto-restore Firebase session on load if already signed in
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (fbUser) => {
+      if (!fbUser) return;
       try {
-        const result = await runExceptionTriage(
-          ex,
-          rules,
-          recon.referenceTimestamp
-        );
-        setTriageMap((prev) => ({ ...prev, [ex.id]: result }));
-        completed++;
-      } catch (err) {
-        failed++;
-        lastError =
-          err instanceof Error ? err.message : 'AI triage request failed.';
+        const profile = await syncAuthProfile();
+        if (profile && actionsRef.current) {
+          print(
+            `[AUTH RESTORED] ${profile.email} | role=${profile.role.toUpperCase()} | Cloud SQL sync active.`,
+            'bright',
+          );
+          await refreshCloudState(actionsRef.current);
+        }
+      } catch {
+        // Silent fallback to local sandbox if backend auth unavailable
       }
-      setBatchState({
-        running: !batchAbortRef.current,
-        completed,
-        total: targets.length,
-        failed,
-        lastError,
-      });
+    });
+    return () => unsub();
+  }, [print, syncAuthProfile]);
+
+  // Live 1-second SLA watch mode
+  useEffect(() => {
+    if (!watchSla) return;
+    const timer = setInterval(() => setWatchTick(Date.now()), 1000);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'q' || e.key === 'Escape' || (e.ctrlKey && e.key.toLowerCase() === 'c')) {
+        e.preventDefault();
+        setWatchSla(false);
+        print('[WATCH] Exited live SLA monitor.', 'muted');
+        setTimeout(() => inputRef.current?.focus(), 0);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [watchSla, print]);
+
+  // Auto-scroll to bottom on new output
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ block: 'end' });
+  }, [lines, watchSla]);
+
+  // Process CSV file from picker or drag-and-drop
+  const handleCsvFile = useCallback(
+    async (file: File, explicitReq?: IngestRequest | null) => {
+      const text = await file.text();
+      const { headers } = parseCsvMatrix(text);
+      if (headers.length === 0) {
+        print(`[ERR] File "${file.name}" is empty or unreadable CSV.`, 'error');
+        return;
+      }
+
+      const detected = detectCsvSource(headers);
+      const sourceKind = explicitReq?.sourceKind ?? detected.sourceKind;
+      const gateway = explicitReq?.gateway ?? detected.gateway ?? 'razorpay';
+      const customProfile = explicitReq?.mappingName
+        ? sessionRef.current.mappings.find((m) => m.name === explicitReq.mappingName)
+        : undefined;
+
+      if (sourceKind === 'merchant') {
+        const res = parseMerchantCsv(text, customProfile?.columnMap);
+        updateState((prev) => ({ ...prev, merchantRows: res.rows }));
+        print(
+          `[INGEST OK] Loaded ${res.rows.length} merchant orders from "${file.name}"${res.errors.length ? ` (${res.errors.length} skipped)` : ''}.`,
+          'bright',
+        );
+      } else if (sourceKind === 'bank') {
+        const res = parseBankStatementCsv(text, customProfile?.columnMap);
+        updateState((prev) => ({ ...prev, bankRows: res.rows }));
+        print(
+          `[INGEST OK] Loaded ${res.rows.length} bank statement UTR entries from "${file.name}"${res.errors.length ? ` (${res.errors.length} skipped)` : ''}.`,
+          'bright',
+        );
+      } else {
+        const res = parseGatewayCsv(text, gateway, customProfile?.columnMap);
+        updateState((prev) => ({ ...prev, gatewayRows: res.rows }));
+        print(
+          `[INGEST OK] Loaded ${res.rows.length} gateway settlement rows from "${file.name}" (adapter=${(res.detectedGateway ?? gateway).toUpperCase()}${customProfile ? `, profile=${customProfile.name}` : ''}).`,
+          'bright',
+        );
+      }
+
+      setBusy(true);
+      try {
+        await persistAndReconcile(actionsRef.current!);
+      } catch (err) {
+        print(`[ERR] ${err instanceof Error ? err.message : String(err)}`, 'error');
+      } finally {
+        setBusy(false);
+        setTimeout(() => inputRef.current?.focus(), 0);
+      }
+    },
+    [print, updateState],
+  );
+
+  const handleFileInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    const req = pendingIngestRef.current;
+    pendingIngestRef.current = null;
+    if (!file) {
+      print('[INGEST] File selection cancelled.', 'muted');
+      return;
+    }
+    await handleCsvFile(file, req);
+  };
+
+  const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragging(false);
+    const files = Array.from(e.dataTransfer.files).filter((f) =>
+      f.name.toLowerCase().endsWith('.csv'),
+    );
+    if (files.length === 0) {
+      print('[WARN] Drop one or more .csv files (Merchant Ledger, Gateway Settlement, or Bank Statement).', 'warn');
+      return;
+    }
+    for (const f of files) {
+      print(`[DROP] Detected CSV "${f.name}" — auto-inspecting headers...`, 'muted');
+      await handleCsvFile(f, null);
+    }
+  };
+
+  const promptLabel = useMemo(() => {
+    if (wizard) {
+      const field = wizard.fields[wizard.stepIndex];
+      return `map[${wizard.name}:${field}]> `;
+    }
+    const userTag = session.user
+      ? `${session.user.email.split('@')[0]}@${session.user.role}`
+      : 'guest@sandbox';
+    return `${userTag}[${session.batchCode}]:~$ `;
+  }, [session.batchCode, session.user, wizard]);
+
+  const handleWizardSubmit = async (val: string) => {
+    if (!wizard) return;
+    const field = wizard.fields[wizard.stepIndex];
+    const mappedCol = val.trim() || field;
+    print(`${promptLabel}${mappedCol}`, 'prompt');
+
+    const nextCollected = { ...wizard.collected, [field]: mappedCol };
+    const nextIdx = wizard.stepIndex + 1;
+
+    if (nextIdx < wizard.fields.length) {
+      setWizard({ ...wizard, stepIndex: nextIdx, collected: nextCollected });
+      return;
     }
 
-    setBatchState((prev) => ({ ...prev, running: false }));
-    appendAudit(
-      'AI_TRIAGE_RUN',
-      `Batch AI Triage finished (${completed}/${targets.length} succeeded${failed > 0 ? `, ${failed} failed` : ''})`,
-      lastError ? `Last error: ${lastError}` : 'All targeted open exceptions triaged cleanly.'
-    );
-  }, [recon.exceptions, recon.referenceTimestamp, workflowMap, triageMap, rules, appendAudit]);
+    // Complete wizard and save profile
+    const profile = {
+      name: wizard.name,
+      gatewayType: wizard.gatewayType,
+      sourceKind: wizard.sourceKind,
+      columnMap: nextCollected,
+    };
+    setWizard(null);
 
-  const handleCancelBatchTriage = useCallback(() => {
-    batchAbortRef.current = true;
-  }, []);
+    if (sessionRef.current.user) {
+      setBusy(true);
+      try {
+        const res = await authFetch('/api/mappings', {
+          method: 'POST',
+          body: JSON.stringify(profile),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to save mapping');
+        updateState((prev) => ({
+          ...prev,
+          mappings: [data.mapping, ...prev.mappings.filter((m) => m.name !== data.mapping.name)],
+        }));
+        print(`[OK] Saved column-mapping profile "${profile.name}" to Cloud SQL PostgreSQL.`, 'bright');
+      } catch (err) {
+        print(`[ERR] ${err instanceof Error ? err.message : String(err)}`, 'error');
+      } finally {
+        setBusy(false);
+      }
+    } else {
+      updateState((prev) => ({
+        ...prev,
+        mappings: [
+          { ...profile, createdBy: 'local-sandbox' },
+          ...prev.mappings.filter((m) => m.name !== profile.name),
+        ],
+      }));
+      print(
+        `[OK] Saved local column-mapping profile "${profile.name}". Use \`ingest ${profile.sourceKind} --map ${profile.name}\`.`,
+        'bright',
+      );
+    }
+  };
 
-  // Download handlers
-  const handleDownloadSampleMerchant = useCallback(() => {
-    const demo = generateRealisticDemoDataset();
-    triggerFileDownload(
-      'merchant_ledger.csv',
-      serializeMerchantLedgerCSV(demo.merchantRows),
-      'text/csv;charset=utf-8;'
-    );
-  }, []);
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (busy) return;
+    const val = input;
+    setInput('');
+    setTabHint('');
+    setHistoryIdx(-1);
 
-  const handleDownloadSampleGateway = useCallback(() => {
-    const demo = generateRealisticDemoDataset();
-    triggerFileDownload(
-      'gateway_settlement.csv',
-      serializeGatewaySettlementCSV(demo.gatewayRows),
-      'text/csv;charset=utf-8;'
-    );
-  }, []);
+    if (wizard) {
+      await handleWizardSubmit(val);
+      return;
+    }
 
-  const handleExportExceptionCSV = useCallback(() => {
-    const csv = buildExceptionReportCSV(recon, workflowMap, triageMap);
-    triggerFileDownload(
-      'reconops_exception_report.csv',
-      csv,
-      'text/csv;charset=utf-8;'
-    );
-    appendAudit(
-      'EXPORT_DOWNLOADED',
-      'Exported Full Exception Report (.csv)',
-      `${recon.exceptions.length} exception rows exported with deterministic variance and AI triage fields.`
-    );
-  }, [recon, workflowMap, triageMap, appendAudit]);
+    const trimmed = val.trim();
+    print(`${promptLabel}${trimmed}`, 'prompt');
+    if (!trimmed) return;
 
-  const handleExportAuditJSON = useCallback(() => {
-    const payload = JSON.stringify(
-      {
-        exported_at: new Date().toISOString(),
-        dataset: datasetName,
-        active_rules: rules,
-        entries: auditLog,
-      },
-      null,
-      2
-    );
-    triggerFileDownload(
-      'reconops_audit_trail.json',
-      payload,
-      'application/json;charset=utf-8;'
-    );
-    appendAudit(
-      'EXPORT_DOWNLOADED',
-      'Exported Immutable Audit Trail (.json)',
-      `${auditLog.length} audit entries included.`
-    );
-  }, [auditLog, datasetName, rules, appendAudit]);
+    setHistory((prev) => {
+      const next = prev[prev.length - 1] === trimmed ? prev : [...prev, trimmed];
+      historyRef.current = next;
+      return next;
+    });
 
-  const handleExportExecutiveSummaryMD = useCallback(() => {
-    const md = buildExecutiveSummaryMarkdown(
-      recon,
-      rules,
-      workflowMap,
-      triageMap,
-      auditLog
-    );
-    triggerFileDownload(
-      'reconops_executive_summary.md',
-      md,
-      'text/markdown;charset=utf-8;'
-    );
-    appendAudit(
-      'EXPORT_DOWNLOADED',
-      'Exported Executive Reconciliation Summary (.md)',
-      `Summary generated for ${recon.summary.totalMerchantOrders} merchant orders.`
-    );
-  }, [recon, rules, workflowMap, triageMap, auditLog, appendAudit]);
+    setBusy(true);
+    try {
+      await executeTerminalCommand(trimmed, actions);
+    } finally {
+      setBusy(false);
+      setTimeout(() => inputRef.current?.focus(), 0);
+    }
+  };
 
-  const handleJumpToCategory = useCallback((category: ExceptionCategory) => {
-    setQueueFilters((prev) => ({
-      ...prev,
-      category,
-      status: 'ALL',
-      rail: 'ALL',
-      search: '',
-      minExposureInr: '',
-    }));
-    setActiveView('queue');
-  }, []);
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.ctrlKey && e.key.toLowerCase() === 'l') {
+      e.preventDefault();
+      clear();
+      return;
+    }
+    if (e.ctrlKey && e.key.toLowerCase() === 'c') {
+      e.preventDefault();
+      if (wizard) {
+        print(`${promptLabel}${input}^C`, 'muted');
+        print('[ABORT] Mapping wizard cancelled.', 'warn');
+        setWizard(null);
+      } else {
+        print(`${promptLabel}${input}^C`, 'muted');
+      }
+      setInput('');
+      setTabHint('');
+      return;
+    }
+    if (e.key === 'Tab' && !wizard) {
+      e.preventDefault();
+      const orderIds = [
+        ...(session.recon?.exceptions.map((ex) => ex.order_id) ?? []),
+        ...(session.recon?.matched.map((m) => m.order_id) ?? []),
+      ];
+      const { completed, matches } = autocompleteInput(input, orderIds);
+      setInput(completed);
+      if (matches.length > 1) {
+        setTabHint(matches.join('   '));
+      } else {
+        setTabHint('');
+      }
+      return;
+    }
+    if (e.key === 'ArrowUp' && !wizard) {
+      e.preventDefault();
+      if (history.length === 0) return;
+      const nextIdx = historyIdx === -1 ? history.length - 1 : Math.max(0, historyIdx - 1);
+      setHistoryIdx(nextIdx);
+      setInput(history[nextIdx] ?? '');
+      return;
+    }
+    if (e.key === 'ArrowDown' && !wizard) {
+      e.preventDefault();
+      if (historyIdx === -1) return;
+      const nextIdx = historyIdx + 1;
+      if (nextIdx >= history.length) {
+        setHistoryIdx(-1);
+        setInput('');
+      } else {
+        setHistoryIdx(nextIdx);
+        setInput(history[nextIdx] ?? '');
+      }
+    }
+  };
+
+  const watchTableLines = useMemo(() => {
+    if (!watchSla || !session.recon) return [];
+    const open = session.recon.exceptions.filter(
+      (e) => e.workflow_status !== 'Resolved' && e.workflow_status !== 'Written Off',
+    );
+    return formatAsciiTable(
+      [
+        { header: 'SEV' },
+        { header: 'ORDER ID' },
+        { header: 'GATEWAY' },
+        { header: 'EXCEPTION TYPE' },
+        { header: 'EXPOSURE', align: 'right' },
+        { header: 'COUNTDOWN' },
+        { header: 'SLA STATE' },
+      ],
+      open.map((e) => {
+        const sla = evaluateSlaRemaining(e.sla_deadline_at, watchTick);
+        return [
+          e.sla_severity,
+          e.order_id,
+          e.gateway.toUpperCase(),
+          e.exception_type,
+          formatINR(e.exposure_paise),
+          sla.formatted,
+          sla.tag,
+        ];
+      }),
+    );
+  }, [watchSla, session.recon, watchTick]);
 
   return (
-    <div className="min-h-screen flex bg-[#F8FAFC] text-slate-900">
-      <Sidebar
-        activeView={activeView}
-        onSelectView={setActiveView}
-        openExceptionsCount={openExceptionsCount}
-        matchedCount={recon.matched.length}
-        auditCount={auditLog.length}
-        datasetName={datasetName}
-        mobileOpen={mobileMenuOpen}
-        onCloseMobile={() => setMobileMenuOpen(false)}
+    <div
+      className="h-dvh w-screen bg-[#050a05] text-[#33ff66] flex flex-col overflow-hidden select-text"
+      onClick={() => inputRef.current?.focus()}
+      onDragOver={(e) => {
+        e.preventDefault();
+        if (!dragging) setDragging(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDragging(false);
+      }}
+      onDrop={handleDrop}
+    >
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".csv,text/csv"
+        className="hidden"
+        onChange={handleFileInputChange}
+        aria-label="Upload CSV file"
       />
 
-      <div className="flex-1 flex flex-col min-w-0">
-        {/* Contextual Top Bar (clean breadcrumb left, single primary utility action right) */}
-        <header className="h-16 bg-white border-b border-slate-200 px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4 sticky top-0 z-30">
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              type="button"
-              onClick={() => setMobileMenuOpen(true)}
-              aria-label="Open navigation menu"
-              className="lg:hidden p-2 -ml-2 rounded-md text-slate-600 hover:text-slate-900 hover:bg-slate-100"
-            >
-              <Menu className="w-5 h-5" />
-            </button>
-            <div className="flex items-center gap-2 text-sm min-w-0 truncate">
-              <span className="text-slate-500 whitespace-nowrap">ReconOps</span>
-              <span className="text-slate-300" aria-hidden="true">
-                /
-              </span>
-              <span className="font-semibold text-slate-900 truncate">
-                {VIEW_TITLES[activeView]}
-              </span>
-            </div>
+      {dragging && (
+        <div className="fixed inset-4 z-50 bg-[#050a05]/95 border border-dashed border-[#33ff66] flex items-center justify-center p-6 pointer-events-none">
+          <pre className="text-sm text-[#a6ffbe] text-center leading-6">
+{`+-----------------------------------------------------------------------+
+|  DROP CSV FILE ONTO RECONOPS TTY                                      |
+|  Auto-detects Merchant Ledger, Bank Statement, or Gateway Settlement  |
+|  (Razorpay / Cashfree / PayU / BillDesk / Paytm)                      |
++-----------------------------------------------------------------------+`}
+          </pre>
+        </div>
+      )}
+
+      <main
+        className="flex-1 overflow-y-auto overflow-x-auto tty-scroll px-4 py-3 text-[13.5px] leading-[1.48]"
+        role="log"
+        aria-live="polite"
+        aria-label="ReconOps Linux Terminal Output"
+      >
+        {lines.map((line) => (
+          <pre
+            key={line.id}
+            className={`whitespace-pre m-0 font-mono ${TONE_CLASS[line.tone]}`}
+          >
+            {line.text || ' '}
+          </pre>
+        ))}
+
+        {watchSla && (
+          <div className="my-2 border border-[#1f8a3c] bg-[#0b140b] px-3 py-2">
+            <pre className="whitespace-pre m-0 text-[#a6ffbe] font-semibold">
+              {`LIVE SLA MONITOR — ${formatTimestampIST(new Date(watchTick).toISOString())} (1s refresh | press 'q' or Ctrl+C to exit)`}
+            </pre>
+            {watchTableLines.map((row, idx) => (
+              <pre
+                key={idx}
+                className={`whitespace-pre m-0 ${
+                  row.includes('[BREACHED]')
+                    ? 'text-[#ff5252]'
+                    : row.includes('[DUE SOON]')
+                      ? 'text-[#ffb800]'
+                      : row.startsWith('+---')
+                        ? 'text-[#1f8a3c]'
+                        : 'text-[#33ff66]'
+                }`}
+              >
+                {row}
+              </pre>
+            ))}
           </div>
+        )}
 
-          <div className="flex items-center gap-3 shrink-0">
-            <button
-              type="button"
-              onClick={handleLoadDemoDataset}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+        {!watchSla && (
+          <form onSubmit={handleSubmit} className="flex items-center mt-1">
+            <label
+              htmlFor="tty-command-input"
+              className="whitespace-pre text-[#a6ffbe] font-semibold shrink-0"
             >
-              <RotateCcw className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
-              Reload Demo Batch
-            </button>
-          </div>
-        </header>
-
-        {/* Main Viewport */}
-        <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 max-w-[1440px] w-full mx-auto">
-          {activeView === 'overview' && (
-            <OverviewView
-              recon={recon}
-              rules={rules}
-              workflowMap={workflowMap}
-              triageMap={triageMap}
-              onJumpToCategory={handleJumpToCategory}
-              onJumpToQueue={() => setActiveView('queue')}
+              {busy ? '[executing...] ' : promptLabel}
+            </label>
+            <input
+              id="tty-command-input"
+              ref={inputRef}
+              type="text"
+              value={input}
+              onChange={(e) => {
+                setInput(e.target.value);
+                if (tabHint) setTabHint('');
+              }}
+              onKeyDown={handleKeyDown}
+              disabled={busy}
+              autoFocus
+              autoComplete="off"
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              aria-label="Terminal command input"
+              className="flex-1 min-w-[240px] bg-transparent border-none outline-none text-[#33ff66] caret-[#33ff66] font-mono text-[13.5px] leading-[1.48] p-0 m-0"
             />
-          )}
+          </form>
+        )}
 
-          {activeView === 'ingestion' && (
-            <IngestionRulesView
-              datasetName={datasetName}
-              merchantCount={merchantRows.length}
-              gatewayCount={gatewayRows.length}
-              rules={rules}
-              onUploadMerchantCSV={handleUploadMerchantCSV}
-              onUploadGatewayCSV={handleUploadGatewayCSV}
-              onLoadDemoDataset={handleLoadDemoDataset}
-              onDownloadSampleMerchantCSV={handleDownloadSampleMerchant}
-              onDownloadSampleGatewayCSV={handleDownloadSampleGateway}
-              onSaveRules={handleSaveRules}
-              uploadError={uploadError}
-              uploadSuccess={uploadSuccess}
-            />
-          )}
+        {tabHint && (
+          <pre className="whitespace-pre-wrap m-0 mt-1 text-[#1f8a3c] text-[12.5px]">
+            {`completions: ${tabHint}`}
+          </pre>
+        )}
 
-          {activeView === 'queue' && (
-            <ExceptionQueueView
-              exceptions={recon.exceptions}
-              workflowMap={workflowMap}
-              triageMap={triageMap}
-              filters={queueFilters}
-              onChangeFilters={setQueueFilters}
-              onSelectException={setSelectedExceptionId}
-              selectedExceptionId={selectedExceptionId}
-              onBatchTriageOpen={handleBatchTriageOpen}
-              onCancelBatchTriage={handleCancelBatchTriage}
-              batchState={batchState}
-            />
-          )}
-
-          {activeView === 'ledger' && (
-            <MatchedLedgerView matched={recon.matched} />
-          )}
-
-          {activeView === 'audit' && (
-            <AuditExportsView
-              auditLog={auditLog}
-              onExportExceptionCSV={handleExportExceptionCSV}
-              onExportAuditJSON={handleExportAuditJSON}
-              onExportExecutiveSummaryMD={handleExportExecutiveSummaryMD}
-            />
-          )}
-        </main>
-      </div>
-
-      {/* Right-Side Exception Detail & Gemini Triage Drawer */}
-      <TriageDrawer
-        exception={selectedException}
-        rules={rules}
-        workflowState={
-          selectedException ? workflowMap[selectedException.id] : undefined
-        }
-        triageResult={
-          selectedException ? triageMap[selectedException.id] : undefined
-        }
-        triageLoading={
-          selectedException ? triageLoadingId === selectedException.id : false
-        }
-        triageError={
-          selectedException
-            ? triageErrorMap[selectedException.id] ?? null
-            : null
-        }
-        onClose={() => setSelectedExceptionId(null)}
-        onUpdateStatus={handleUpdateStatus}
-        onRunTriage={handleRunSingleTriage}
-      />
+        <div ref={bottomRef} />
+      </main>
     </div>
   );
 }
