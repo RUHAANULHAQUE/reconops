@@ -4,6 +4,8 @@ import type {
   BankStatementRecord,
   CardNetwork,
   CategoryBreakdown,
+  ChargebackCaseItem,
+  ChargebackSignal,
   ClearingStatus,
   ExceptionItem,
   ExceptionType,
@@ -242,6 +244,7 @@ export const EXCEPTION_LABELS: Record<ExceptionType, string> = {
   DUPLICATE_MERCHANT_ORDER: 'Duplicate Merchant Order',
   UNCAPTURED_SETTLED: 'Uncaptured Order Settled',
   AMOUNT_MISMATCH: 'Amount Mismatch',
+  PARTIAL_CAPTURE_PENDING: 'Partial Capture Pending',
   REFUND_MISMATCH: 'Refund Mismatch',
   FEE_OR_GST_VARIANCE: 'Fee / GST Variance',
   TIMING_CUTOFF_DELAY: 'Timing Cutoff Delay',
@@ -249,6 +252,7 @@ export const EXCEPTION_LABELS: Record<ExceptionType, string> = {
   BANK_AMOUNT_MISMATCH: 'Bank Amount Mismatch',
   UNMATCHED_BANK_CREDIT: 'Unmatched Bank Credit',
   CHARGEBACK_DISPUTE: 'Chargeback Dispute',
+  UNCOLLECTED_CHARGEBACK_WIN: 'Uncollected Chargeback Win',
   RESERVE_OR_TDS_VARIANCE: 'Reserve / TDS Variance',
 };
 
@@ -259,6 +263,7 @@ const ALL_EXCEPTION_TYPES: ExceptionType[] = [
   'DUPLICATE_MERCHANT_ORDER',
   'UNCAPTURED_SETTLED',
   'AMOUNT_MISMATCH',
+  'PARTIAL_CAPTURE_PENDING',
   'REFUND_MISMATCH',
   'FEE_OR_GST_VARIANCE',
   'TIMING_CUTOFF_DELAY',
@@ -266,11 +271,13 @@ const ALL_EXCEPTION_TYPES: ExceptionType[] = [
   'BANK_AMOUNT_MISMATCH',
   'UNMATCHED_BANK_CREDIT',
   'CHARGEBACK_DISPUTE',
+  'UNCOLLECTED_CHARGEBACK_WIN',
   'RESERVE_OR_TDS_VARIANCE',
 ];
 
-const ALL_RAILS: PaymentRail[] = ['UPI', 'Credit Card', 'Debit Card', 'NetBanking'];
-const ALL_GATEWAYS: GatewayProvider[] = ['razorpay', 'cashfree', 'payu', 'billdesk', 'paytm', 'custom'];
+// Audit #26: Include UNKNOWN rail and unknown gateway so rollups always sum to 100% of totals
+const ALL_RAILS: PaymentRail[] = ['UPI', 'Credit Card', 'Debit Card', 'NetBanking', 'UNKNOWN'];
+const ALL_GATEWAYS: GatewayProvider[] = ['razorpay', 'cashfree', 'payu', 'billdesk', 'paytm', 'custom', 'unknown'];
 
 /**
  * Audit Item #7: Only captured/settled/refunded statuses enter active settlement clearing.
@@ -337,10 +344,10 @@ function extractDateKey(isoOrDate: string): string {
 }
 
 /**
- * Audit Item #9: Deterministically resolves the applicable MDR rule supporting:
- * - gateway specificity (exact gateway beats 'all')
- * - cardNetwork specificity (exact network beats 'standard')
- * - amount slab & effective date range
+ * Audit Item #9: Deterministically resolves the applicable MDR rule.
+ * Strictly filters cardNetwork (`r.cardNetwork === cardNetwork || r.cardNetwork === 'standard'`)
+ * so a gateway override for `corporate` NEVER hijacks `visa_mc_domestic`, `rupay_credit`,
+ * `international`, or `emi` orders! Exact cardNetwork beats fallback `standard`, then exact gateway beats `all`.
  */
 export function resolveMdrRule(
   rail: PaymentRail,
@@ -355,6 +362,8 @@ export function resolveMdrRule(
     if (!r.isActive || r.rail !== rail) return false;
     const ruleGw = r.gateway || 'all';
     if (ruleGw !== 'all' && ruleGw !== gateway) return false;
+    // Audit #9: Never match a rule scoped to a DIFFERENT specific card network!
+    if (r.cardNetwork !== cardNetwork && r.cardNetwork !== 'standard') return false;
     if (dateKey < r.effectiveFrom) return false;
     if (r.effectiveTo && dateKey > r.effectiveTo) return false;
     if (grossAmountPaise < r.minAmountPaise) return false;
@@ -365,13 +374,13 @@ export function resolveMdrRule(
   if (candidates.length === 0) return null;
 
   candidates.sort((a, b) => {
+    const aNetScore = a.cardNetwork === cardNetwork ? 2 : 1;
+    const bNetScore = b.cardNetwork === cardNetwork ? 2 : 1;
+    if (bNetScore !== aNetScore) return bNetScore - aNetScore;
+
     const aGwScore = (a.gateway || 'all') === gateway && gateway !== 'all' ? 2 : 1;
     const bGwScore = (b.gateway || 'all') === gateway && gateway !== 'all' ? 2 : 1;
     if (bGwScore !== aGwScore) return bGwScore - aGwScore;
-
-    const aNetScore = a.cardNetwork === cardNetwork ? 2 : a.cardNetwork === 'standard' ? 1 : 0;
-    const bNetScore = b.cardNetwork === cardNetwork ? 2 : b.cardNetwork === 'standard' ? 1 : 0;
-    if (bNetScore !== aNetScore) return bNetScore - aNetScore;
 
     return b.effectiveFrom.localeCompare(a.effectiveFrom);
   });
@@ -391,8 +400,10 @@ export function resolveMdrBps(
 }
 
 /**
- * Audit Item #9: Pure integer-paise calculation for expected MDR (bps, flat ₹, max(flat, bps),
+ * Audit Items #9 & #12: Pure integer-paise calculation for expected MDR (bps, flat ₹, max(flat, bps),
  * flat+bps, and merchant vs customer convenience surcharge) + GST on MDR.
+ * Returns `contractedMdrPaise`/`contractedGstPaise` separately so `feeBearer === 'CUSTOMER'`
+ * reconciles gateway surcharge deductions without false AMOUNT_MISMATCH or MDR_OVERCHARGE.
  */
 export function calculateExpectedFeesPaise(
   grossAmountPaise: number,
@@ -402,40 +413,68 @@ export function calculateExpectedFeesPaise(
   rules: MdrRuleTier[],
   gstRateBps: number,
   gateway: GatewayProvider | 'all' = 'all',
-): { mdrBps: number; mdrPaise: number; gstPaise: number; feeBearer: 'MERCHANT' | 'CUSTOMER' } {
+): {
+  mdrBps: number;
+  mdrPaise: number;
+  gstPaise: number;
+  contractedMdrPaise: number;
+  contractedGstPaise: number;
+  feeBearer: 'MERCHANT' | 'CUSTOMER';
+} {
   const rule = resolveMdrRule(rail, cardNetwork, grossAmountPaise, txnTimestampIso, rules, gateway);
   if (!rule) {
-    return { mdrBps: 0, mdrPaise: 0, gstPaise: 0, feeBearer: 'MERCHANT' };
-  }
-
-  const feeBearer = rule.feeBearer ?? 'MERCHANT';
-  if (feeBearer === 'CUSTOMER') {
-    // Customer paid convenience surcharge on top; zero merchant fee deduction expected
-    return { mdrBps: rule.mdrBps, mdrPaise: 0, gstPaise: 0, feeBearer: 'CUSTOMER' };
+    return {
+      mdrBps: 0,
+      mdrPaise: 0,
+      gstPaise: 0,
+      contractedMdrPaise: 0,
+      contractedGstPaise: 0,
+      feeBearer: 'MERCHANT',
+    };
   }
 
   const bpsFee = Math.round((grossAmountPaise * rule.mdrBps) / 10000);
   const flatFee = rule.flatFeePaise ?? 0;
-  let mdrPaise = bpsFee;
+  let computedMdr = bpsFee;
 
   switch (rule.feeMode ?? 'bps') {
     case 'flat':
-      mdrPaise = flatFee;
+      computedMdr = flatFee;
       break;
     case 'max_flat_bps':
-      mdrPaise = Math.max(flatFee, bpsFee);
+      computedMdr = Math.max(flatFee, bpsFee);
       break;
     case 'flat_plus_bps':
-      mdrPaise = flatFee + bpsFee;
+      computedMdr = flatFee + bpsFee;
       break;
     case 'bps':
     default:
-      mdrPaise = bpsFee;
+      computedMdr = bpsFee;
       break;
   }
 
-  const gstPaise = Math.round((mdrPaise * gstRateBps) / 10000);
-  return { mdrBps: rule.mdrBps, mdrPaise, gstPaise, feeBearer };
+  const computedGst = Math.round((computedMdr * gstRateBps) / 10000);
+  const feeBearer = rule.feeBearer ?? 'MERCHANT';
+
+  if (feeBearer === 'CUSTOMER') {
+    return {
+      mdrBps: rule.mdrBps,
+      mdrPaise: 0,
+      gstPaise: 0,
+      contractedMdrPaise: computedMdr,
+      contractedGstPaise: computedGst,
+      feeBearer: 'CUSTOMER',
+    };
+  }
+
+  return {
+    mdrBps: rule.mdrBps,
+    mdrPaise: computedMdr,
+    gstPaise: computedGst,
+    contractedMdrPaise: computedMdr,
+    contractedGstPaise: computedGst,
+    feeBearer,
+  };
 }
 
 /**
@@ -468,7 +507,10 @@ export function calculateSlaAssignment(
   ) {
     severity = 'P1';
     slaHours = 8;
-  } else if (exceptionType === 'TIMING_CUTOFF_DELAY') {
+  } else if (exceptionType === 'UNCOLLECTED_CHARGEBACK_WIN') {
+    severity = 'P1';
+    slaHours = 12;
+  } else if (exceptionType === 'TIMING_CUTOFF_DELAY' || exceptionType === 'PARTIAL_CAPTURE_PENDING') {
     severity = 'P3';
     slaHours = 48;
   } else {
@@ -486,7 +528,7 @@ export function calculateSlaAssignment(
 }
 
 function classifyExposureSide(type: ExceptionType, financialVariancePaise: number): ExposureSide {
-  if (type === 'TIMING_CUTOFF_DELAY') return 'TIMING_ONLY';
+  if (type === 'TIMING_CUTOFF_DELAY' || type === 'PARTIAL_CAPTURE_PENDING') return 'TIMING_ONLY';
   if (
     type === 'ORPHAN_IN_GATEWAY' ||
     type === 'DUPLICATE_DEBIT' ||
@@ -558,7 +600,7 @@ export function recomputeSummaryForExceptions(
       feeVariancePaise: rOpen.reduce((s, e) => s + e.fee_variance_paise, 0),
       openExceptions: rOpen.length,
     };
-  });
+  }).filter((r) => r.rail !== 'UNKNOWN' || r.orderCount > 0 || r.openExceptions > 0);
 
   const byGateway = baseSummary.byGateway.map((g) => {
     const gOpen = openExceptions.filter((e) => e.gateway === g.gateway);
@@ -585,9 +627,11 @@ export function recomputeSummaryForExceptions(
 
 /**
  * Pure deterministic Rolling T+N 3-Way Reconciliation Engine:
- *   - Leg 1: Captured Merchant Orders <-> Gateway SALE & first-class REFUND rows (tiered gateway/flat/surcharge MDR + GST)
- *   - Leg 1b: Non-sale Gateway Adjustments (Chargebacks, Reserves, Instant Refund Fees, Section 194-O 0.10% TDS)
- *   - Leg 2: Gateway UTR Payout Totals <-> Bank Statement UTR Credits (blank UTR detection, T+N business-day grace window, full-UTR short-credit quarantine)
+ *   - Leg 1: Captured Merchant Orders <-> Gateway SALE & first-class REFUND rows
+ *     (strict cardNetwork MDR precedence, customer-borne convenience fees, partial/multi captures)
+ *   - Leg 1b: Non-sale Gateway Adjustments (Chargebacks linked to cases, Reserves, Instant Refund Fees, Section 194-O TDS)
+ *   - Leg 2: Signed Gateway UTR Payout Totals (positive, zero, and net-negative) <-> Bank Statement UTR Credits/Debits
+ *     (blank UTR detection, T+N business-day grace window, separate refund UTR verification, full-UTR quarantine)
  */
 export function runThreeWayReconciliation(
   merchantRows: MerchantOrderRecord[],
@@ -597,6 +641,7 @@ export function runThreeWayReconciliation(
   policy: PolicySettings = DEFAULT_POLICY_SETTINGS,
   cutoffIso: string = '2026-12-30T09:00:00+05:30',
   nowMs: number = Date.now(),
+  existingChargebacks: ChargebackCaseItem[] = [],
 ): ReconResult {
   const cutoffMs = new Date(cutoffIso).getTime();
   const safeCutoffMs = Number.isFinite(cutoffMs) ? cutoffMs : nowMs;
@@ -605,7 +650,7 @@ export function runThreeWayReconciliation(
   const reserveCapBps = policy.reserveCapBps ?? 200;
   const bankGraceDays = policy.bankSettlementGraceDays ?? 2;
 
-  // Partition Gateway rows into SALE, first-class REFUND (Audit #5), and Adjustments
+  // Partition Gateway rows into SALE, first-class REFUND, and Adjustments
   const saleGatewayRows = gatewayRows.filter((g) => g.entry_type === 'SALE');
   const refundGatewayRows = gatewayRows.filter((g) => g.entry_type === 'REFUND');
   const adjustmentGatewayRows = gatewayRows.filter(
@@ -622,7 +667,7 @@ export function runThreeWayReconciliation(
     bankByUtr.set(key, list);
   }
 
-  // Group ALL gateway rows with non-blank UTR to verify Leg-2 net bank payout per UTR
+  // Group ALL gateway rows with non-blank UTR to verify Leg-2 net bank payout/debit per UTR
   const gwRowsByUtr = new Map<string, GatewaySettlementRecord[]>();
   for (const g of gatewayRows) {
     const key = g.utr_number.trim();
@@ -632,6 +677,7 @@ export function runThreeWayReconciliation(
     gwRowsByUtr.set(key, list);
   }
 
+  // Audit #10: Full signed Leg-2 UTR verification (positive credits, net-zero, AND net-negative debits!)
   const utrBankStatus = new Map<
     string,
     {
@@ -653,20 +699,31 @@ export function runThreeWayReconciliation(
       rows[0]?.settlement_date ?? cutoffIso.slice(0, 10),
     );
 
-    if (expectedUtrPaise <= 0) {
-      utrBankStatus.set(utr, {
-        status: 'VERIFIED',
-        expectedUtrPaise,
-        bankCreditPaise,
-        variancePaise: bankCreditPaise - expectedUtrPaise,
-        bankRecords: matchingBank,
-        latestSettlementDate,
-      });
+    if (expectedUtrPaise === 0) {
+      if (matchingBank.length === 0 || Math.abs(bankCreditPaise) <= tolerance) {
+        utrBankStatus.set(utr, {
+          status: 'VERIFIED',
+          expectedUtrPaise: 0,
+          bankCreditPaise,
+          variancePaise: bankCreditPaise,
+          bankRecords: matchingBank,
+          latestSettlementDate,
+        });
+      } else {
+        utrBankStatus.set(utr, {
+          status: 'MISMATCH',
+          expectedUtrPaise: 0,
+          bankCreditPaise,
+          variancePaise: bankCreditPaise,
+          bankRecords: matchingBank,
+          latestSettlementDate,
+        });
+      }
       continue;
     }
 
+    // Both positive (expectedUtrPaise > 0) AND net-negative (expectedUtrPaise < 0) UTRs require bank confirmation!
     if (matchingBank.length === 0) {
-      // Audit Item #1: Check Indian banking business-day grace window (Friday -> Monday NEFT/RTGS)
       const bizDaysElapsed = countIndianBusinessDaysBetween(latestSettlementDate, cutoffIso);
       const isWithinBankGrace = bizDaysElapsed < bankGraceDays;
       utrBankStatus.set(utr, {
@@ -698,7 +755,7 @@ export function runThreeWayReconciliation(
     }
   }
 
-  // Audit Item #7: Detect duplicate merchant order_ids AND separate non-captured statuses
+  // Detect duplicate merchant order_ids AND separate non-captured statuses
   const merchantGroups = new Map<string, MerchantOrderRecord[]>();
   for (const m of merchantRows) {
     const key = m.order_id.trim();
@@ -712,7 +769,11 @@ export function runThreeWayReconciliation(
   const nonCapturedOrders = new Map<string, MerchantOrderRecord>();
   const capturedMerchantRows: MerchantOrderRecord[] = [];
 
-  const orderClearingUpdates: Array<{ orderId: string; clearingStatus: ClearingStatus }> = [];
+  const orderClearingUpdates: Array<{
+    orderId: string;
+    clearingStatus: ClearingStatus;
+    settledGrossPaise?: number;
+  }> = [];
   const gatewayClearingUpdates: Array<{ settlementId: string; clearingStatus: ClearingStatus }> = [];
 
   for (const [orderId, list] of merchantGroups.entries()) {
@@ -750,13 +811,32 @@ export function runThreeWayReconciliation(
     gwRefundsByOrder.set(key, list);
   }
 
+  // Audit #14: Index existing chargeback cases by order_id
+  const existingChargebacksByOrder = new Map<string, ChargebackCaseItem[]>();
+  for (const cb of existingChargebacks) {
+    const key = cb.order_id.trim();
+    if (!key) continue;
+    const list = existingChargebacksByOrder.get(key) ?? [];
+    list.push(cb);
+    existingChargebacksByOrder.set(key, list);
+  }
+
   const matched: MatchedLedgerItem[] = [];
   const exceptions: ExceptionItem[] = [];
   const adjustments: AdjustmentLedgerItem[] = [];
+  const chargebackSignals: ChargebackSignal[] = [];
   let rollingPendingBankCount = 0;
   let rollingPendingBankPaise = 0;
 
-  // Step A: Emit DUPLICATE_MERCHANT_ORDER exceptions (Audit #7)
+  // Track which mismatched batched UTRs already recorded the primary UTR-level variance amount
+  const bankMismatchPrimaryRecorded = new Set<string>();
+  // Track which UTRs have at least one SALE or REFUND row referencing them
+  const utrsWithSaleOrRefund = new Set<string>();
+  for (const r of [...saleGatewayRows, ...refundGatewayRows]) {
+    if (r.utr_number.trim()) utrsWithSaleOrRefund.add(r.utr_number.trim());
+  }
+
+  // Step A: Emit DUPLICATE_MERCHANT_ORDER exceptions
   for (const [orderId, dupList] of duplicateMerchantOrders.entries()) {
     const first = dupList[0];
     const totalGross = dupList.reduce((s, r) => s + r.gross_amount_paise, 0);
@@ -797,17 +877,27 @@ export function runThreeWayReconciliation(
     });
   }
 
-  // Step B: Process Non-Sale Adjustments (Chargebacks, Reserves, Instant Refund Fees, Section 194-O TDS)
+  // Step B: Process Non-Sale Adjustments (Chargebacks, Reserves, Instant Refund Fees, Section 194-O TDS, Fee Adjustments)
   const chargebackReversalOrders = new Set(
     adjustmentGatewayRows
       .filter((a) => a.entry_type === 'CHARGEBACK_REVERSAL')
       .map((a) => a.order_id.trim()),
   );
+  const verifiedChargebackReversalOrders = new Set<string>();
+  const adjustmentOnlyUtrFlagged = new Set<string>();
 
   for (const adj of adjustmentGatewayRows) {
     const adjType = adj.entry_type as AdjustmentType;
-    const utrInfo = adj.utr_number.trim() ? utrBankStatus.get(adj.utr_number.trim()) : undefined;
+    const adjUtr = adj.utr_number.trim();
+    const utrInfo = adjUtr ? utrBankStatus.get(adjUtr) : undefined;
     const bankConfirmed = utrInfo ? utrInfo.status === 'VERIFIED' : false;
+    const bankAccount = utrInfo?.bankRecords[0]?.bank_account ?? '';
+    const linkedCases = existingChargebacksByOrder.get(adj.order_id.trim()) ?? [];
+    const linkedCase = linkedCases.find((c) => c.gateway === adj.gateway) ?? linkedCases[0] ?? null;
+
+    if (adjType === 'CHARGEBACK_REVERSAL' && bankConfirmed && adj.order_id.trim()) {
+      verifiedChargebackReversalOrders.add(adj.order_id.trim());
+    }
 
     adjustments.push({
       id: `ADJ-${adj.settlement_id}`,
@@ -820,39 +910,68 @@ export function runThreeWayReconciliation(
       gst_paise: adj.gst_on_mdr_paise,
       settlement_date: adj.settlement_date,
       bank_confirmed: bankConfirmed,
+      bank_account: bankAccount,
+      chargeback_case_id: linkedCase?.id ?? null,
+      case_status: linkedCase?.case_status ?? null,
       notes: adj.notes ?? adjType,
     });
 
-    if (adjType === 'CHARGEBACK_DEBIT' && !chargebackReversalOrders.has(adj.order_id.trim())) {
-      const exposure = Math.abs(adj.net_settled_paise);
+    // Mark bank-confirmed adjustments as THREE_WAY_MATCHED so they aren't re-processed indefinitely
+    if (bankConfirmed) {
+      gatewayClearingUpdates.push({
+        settlementId: adj.settlement_id,
+        clearingStatus: 'THREE_WAY_MATCHED',
+      });
+    } else if (utrInfo?.status === 'PENDING_BANK_GRACE') {
+      gatewayClearingUpdates.push({
+        settlementId: adj.settlement_id,
+        clearingStatus: 'GATEWAY_SETTLED_PENDING_BANK',
+      });
+    }
+
+    // Audit #10: If an adjustment sits on an adjustment-only UTR (e.g. net-negative chargeback/reserve debit)
+    // whose Leg-2 bank debit/credit is MISSING or MISMATCHED, emit a Leg-2 exception once per UTR!
+    if (
+      adjUtr &&
+      !utrsWithSaleOrRefund.has(adjUtr) &&
+      utrInfo &&
+      (utrInfo.status === 'MISMATCH' || utrInfo.status === 'MISSING') &&
+      !adjustmentOnlyUtrFlagged.has(adjUtr)
+    ) {
+      adjustmentOnlyUtrFlagged.add(adjUtr);
       const anchorMs = resolveAnchorTimestampMs(adj.settlement_date, safeCutoffMs);
-      const sla = calculateSlaAssignment('CHARGEBACK_DISPUTE', exposure, anchorMs);
+      const isMismatch = utrInfo.status === 'MISMATCH';
+      const excType: ExceptionType = isMismatch ? 'BANK_AMOUNT_MISMATCH' : 'BANK_CREDIT_MISSING';
+      const bankVar = utrInfo.variancePaise;
+      const sla = calculateSlaAssignment(excType, Math.abs(bankVar), anchorMs);
       exceptions.push({
-        id: `EXC-CB-${adj.settlement_id}`,
-        order_id: adj.order_id,
-        utr_numbers: adj.utr_number ? [adj.utr_number] : [],
+        id: `EXC-${isMismatch ? 'BANKAMT' : 'BANKMISS'}-ADJ-${adjUtr}`,
+        order_id: adj.order_id || `UTR-${adjUtr}`,
+        utr_numbers: [adjUtr],
         gateway: adj.gateway,
         payment_rail: adj.payment_rail,
         card_network: adj.card_network,
-        exception_type: 'CHARGEBACK_DISPUTE',
-        exposure_side: 'RECEIVABLE_AT_RISK',
+        exception_type: excType,
+        exposure_side: classifyExposureSide(excType, bankVar),
         applied_mdr_bps: 0,
         merchant_record: merchantByOrder.get(adj.order_id.trim()) ?? null,
-        gateway_records: [adj],
-        bank_records: utrInfo?.bankRecords ?? [],
+        gateway_records: gwRowsByUtr.get(adjUtr) ?? [adj],
+        bank_records: utrInfo.bankRecords,
         expected_mdr_paise: 0,
         expected_gst_paise: 0,
-        expected_net_paise: 0,
+        expected_net_paise: utrInfo.expectedUtrPaise,
         actual_mdr_paise: adj.mdr_fee_paise,
         actual_gst_paise: adj.gst_on_mdr_paise,
-        actual_net_settled_paise: adj.net_settled_paise,
-        bank_credited_paise: utrInfo?.bankCreditPaise ?? 0,
+        actual_net_settled_paise: utrInfo.expectedUtrPaise,
+        bank_credited_paise: utrInfo.bankCreditPaise,
         fee_variance_paise: 0,
-        bank_variance_paise: 0,
-        financial_variance_paise: adj.net_settled_paise,
-        exposure_paise: exposure,
+        bank_variance_paise: bankVar,
+        financial_variance_paise: bankVar,
+        exposure_paise: Math.abs(bankVar),
         pending_timing_paise: 0,
-        deterministic_reason: `Unreversed customer chargeback debit of ${formatINR(exposure)} (${adj.settlement_id}) deducted from ${adj.gateway.toUpperCase()} payout UTR ${adj.utr_number || 'NONE'}. Submit representment evidence before SLA expiry.`,
+        deterministic_reason: isMismatch
+          ? `Adjustment UTR ${adjUtr} expected bank net ${formatSignedINR(utrInfo.expectedUtrPaise)}, but bank statement posted ${formatSignedINR(utrInfo.bankCreditPaise)} (variance ${formatSignedINR(bankVar)}).`
+          : `Adjustment UTR ${adjUtr} expected bank net ${formatSignedINR(utrInfo.expectedUtrPaise)} (${adjType}), exceeded ${bankGraceDays}-business-day grace with NO bank statement entry.`,
         sla_severity: sla.severity,
         sla_hours: sla.slaHours,
         sla_deadline_at: sla.deadlineIso,
@@ -861,8 +980,78 @@ export function runThreeWayReconciliation(
       });
     }
 
-    // Audit Item #11: Statutory Section 194-O TDS uses policy.tdsRateBps (default 10 bps = 0.10%)
-    // and Rolling Reserve uses policy.reserveCapBps (default 200 bps = 2.00%).
+    // Audit #14: Chargeback Debits & Reversals linked to chargeback_cases
+    if (adjType === 'CHARGEBACK_DEBIT') {
+      const exposure = Math.abs(adj.net_settled_paise);
+      chargebackSignals.push({
+        orderId: adj.order_id,
+        settlementId: adj.settlement_id,
+        adjustmentKey: `ADJ-${adj.settlement_id}`,
+        utrNumber: adj.utr_number,
+        gateway: adj.gateway,
+        amountPaise: exposure,
+        type: 'DEBIT',
+        settlementDate: adj.settlement_date,
+        bankConfirmed,
+      });
+
+      const isAlreadyClosedLoss = linkedCase?.case_status === 'LOST' || linkedCase?.case_status === 'ACCEPTED';
+      if (!chargebackReversalOrders.has(adj.order_id.trim()) && !isAlreadyClosedLoss) {
+        const anchorMs = resolveAnchorTimestampMs(adj.settlement_date, safeCutoffMs);
+        const sla = calculateSlaAssignment('CHARGEBACK_DISPUTE', exposure, anchorMs);
+        const caseSuffix = linkedCase
+          ? ` Linked dispute case ${linkedCase.case_code} (${linkedCase.case_status}) tracked — no duplicate exposure.`
+          : ' No matching chargeback case exists yet — uncontested surprise debit, open dispute case immediately.';
+        exceptions.push({
+          id: `EXC-CB-${adj.settlement_id}`,
+          order_id: adj.order_id,
+          utr_numbers: adj.utr_number ? [adj.utr_number] : [],
+          gateway: adj.gateway,
+          payment_rail: adj.payment_rail,
+          card_network: adj.card_network,
+          exception_type: 'CHARGEBACK_DISPUTE',
+          exposure_side: 'RECEIVABLE_AT_RISK',
+          applied_mdr_bps: 0,
+          merchant_record: merchantByOrder.get(adj.order_id.trim()) ?? null,
+          gateway_records: [adj],
+          bank_records: utrInfo?.bankRecords ?? [],
+          expected_mdr_paise: 0,
+          expected_gst_paise: 0,
+          expected_net_paise: 0,
+          actual_mdr_paise: adj.mdr_fee_paise,
+          actual_gst_paise: adj.gst_on_mdr_paise,
+          actual_net_settled_paise: adj.net_settled_paise,
+          bank_credited_paise: utrInfo?.bankCreditPaise ?? 0,
+          fee_variance_paise: 0,
+          bank_variance_paise: 0,
+          financial_variance_paise: adj.net_settled_paise,
+          exposure_paise: exposure,
+          pending_timing_paise: 0,
+          deterministic_reason: `Unreversed customer chargeback debit of ${formatINR(exposure)} (${adj.settlement_id}) deducted from ${adj.gateway.toUpperCase()} payout UTR ${adj.utr_number || 'NONE'}.${caseSuffix}`,
+          sla_severity: sla.severity,
+          sla_hours: sla.slaHours,
+          sla_deadline_at: sla.deadlineIso,
+          detected_at: new Date(anchorMs).toISOString(),
+          workflow_status: 'Open',
+        });
+      }
+    }
+
+    if (adjType === 'CHARGEBACK_REVERSAL') {
+      chargebackSignals.push({
+        orderId: adj.order_id,
+        settlementId: adj.settlement_id,
+        adjustmentKey: `ADJ-${adj.settlement_id}`,
+        utrNumber: adj.utr_number,
+        gateway: adj.gateway,
+        amountPaise: Math.abs(adj.net_settled_paise),
+        type: 'REVERSAL',
+        settlementDate: adj.settlement_date,
+        bankConfirmed,
+      });
+    }
+
+    // Statutory Section 194-O TDS (policy.tdsRateBps) & Rolling Reserve (policy.reserveCapBps)
     if (adjType === 'ROLLING_RESERVE_HOLD' || adjType === 'TDS_194O') {
       const m = merchantByOrder.get(adj.order_id.trim()) ?? null;
       const absAmt = Math.abs(adj.net_settled_paise);
@@ -886,7 +1075,7 @@ export function runThreeWayReconciliation(
         const sla = calculateSlaAssignment('RESERVE_OR_TDS_VARIANCE', excessPaise, anchorMs);
         exceptions.push({
           id: `EXC-ADJ-${adj.settlement_id}`,
-          order_id: adj.order_id,
+          order_id: adj.order_id || `BATCH-${adj.settlement_id}`,
           utr_numbers: adj.utr_number ? [adj.utr_number] : [],
           gateway: adj.gateway,
           payment_rail: adj.payment_rail,
@@ -923,15 +1112,111 @@ export function runThreeWayReconciliation(
     }
   }
 
-  // Track which mismatched batched UTRs already recorded the primary UTR-level variance amount
-  const bankMismatchPrimaryRecorded = new Set<string>();
+  // Audit #14: Flag WON chargeback cases that still lack a bank-confirmed CHARGEBACK_REVERSAL credit!
+  for (const cb of existingChargebacks) {
+    if (cb.case_status !== 'WON') continue;
+    const orderKey = cb.order_id.trim();
+    if (cb.reversal_utr || verifiedChargebackReversalOrders.has(orderKey)) continue;
+    const anchorMs = resolveAnchorTimestampMs(cb.updated_at, safeCutoffMs);
+    const sla = calculateSlaAssignment('UNCOLLECTED_CHARGEBACK_WIN', cb.amount_paise, anchorMs);
+    exceptions.push({
+      id: `EXC-CBWIN-${cb.case_code}`,
+      order_id: cb.order_id,
+      utr_numbers: [],
+      gateway: cb.gateway,
+      payment_rail: 'Credit Card',
+      card_network: 'standard',
+      exception_type: 'UNCOLLECTED_CHARGEBACK_WIN',
+      exposure_side: 'RECEIVABLE_AT_RISK',
+      applied_mdr_bps: 0,
+      merchant_record: merchantByOrder.get(orderKey) ?? null,
+      gateway_records: [],
+      bank_records: [],
+      expected_mdr_paise: 0,
+      expected_gst_paise: 0,
+      expected_net_paise: cb.amount_paise,
+      actual_mdr_paise: 0,
+      actual_gst_paise: 0,
+      actual_net_settled_paise: 0,
+      bank_credited_paise: 0,
+      fee_variance_paise: 0,
+      bank_variance_paise: -cb.amount_paise,
+      financial_variance_paise: -cb.amount_paise,
+      exposure_paise: cb.amount_paise,
+      pending_timing_paise: 0,
+      deterministic_reason: `Chargeback case ${cb.case_code} for order ${cb.order_id} (${formatINR(cb.amount_paise)}) is marked WON, but no bank-confirmed CHARGEBACK_REVERSAL UTR has landed yet.`,
+      sla_severity: sla.severity,
+      sla_hours: sla.slaHours,
+      sla_deadline_at: sla.deadlineIso,
+      detected_at: new Date(anchorMs).toISOString(),
+      workflow_status: 'Open',
+    });
+  }
 
-  // Step C: Process every CAPTURED Merchant Order (Leg 1 + Async Refunds + Leg 2)
+  // Helper to evaluate Leg-2 bank status across ALL UTRs belonging to an order (Sale UTR + separate Refund UTR!)
+  const evaluateCombinedLeg2 = (rows: GatewaySettlementRecord[]) => {
+    const blankRows = rows.filter((r) => !r.utr_number.trim());
+    if (blankRows.length > 0) {
+      return {
+        state: 'BLANK_UTR' as const,
+        failingUtr: '',
+        failingInfo: undefined,
+        failingRow: blankRows[0],
+        utrs: Array.from(new Set(rows.map((r) => r.utr_number.trim()).filter(Boolean))),
+      };
+    }
+    const utrs = Array.from(new Set(rows.map((r) => r.utr_number.trim())));
+    for (const u of utrs) {
+      const info = utrBankStatus.get(u);
+      if (info && info.status === 'MISMATCH') {
+        return {
+          state: 'MISMATCH' as const,
+          failingUtr: u,
+          failingInfo: info,
+          failingRow: rows.find((r) => r.utr_number.trim() === u) ?? rows[0],
+          utrs,
+        };
+      }
+    }
+    for (const u of utrs) {
+      const info = utrBankStatus.get(u);
+      if (!info || info.status === 'MISSING') {
+        return {
+          state: 'MISSING' as const,
+          failingUtr: u,
+          failingInfo: info,
+          failingRow: rows.find((r) => r.utr_number.trim() === u) ?? rows[0],
+          utrs,
+        };
+      }
+    }
+    for (const u of utrs) {
+      const info = utrBankStatus.get(u);
+      if (info && info.status === 'PENDING_BANK_GRACE') {
+        return {
+          state: 'PENDING_BANK_GRACE' as const,
+          failingUtr: u,
+          failingInfo: info,
+          failingRow: rows.find((r) => r.utr_number.trim() === u) ?? rows[0],
+          utrs,
+        };
+      }
+    }
+    return {
+      state: 'VERIFIED' as const,
+      failingUtr: utrs[0] ?? '',
+      failingInfo: utrs[0] ? utrBankStatus.get(utrs[0]) : undefined,
+      failingRow: rows[0],
+      utrs,
+    };
+  };
+
+  // Step C: Process every CAPTURED Merchant Order (Leg 1 + Convenience Fees + Partial/Multi Captures + Async Refunds + Leg 2)
   for (const m of capturedMerchantRows) {
     const orderId = m.order_id.trim();
     const gwList = gwSalesByOrder.get(orderId) ?? [];
     const refundList = gwRefundsByOrder.get(orderId) ?? [];
-    const { mdrBps, mdrPaise: expectedMdr, gstPaise: expectedGst } = calculateExpectedFeesPaise(
+    const feeCalc = calculateExpectedFeesPaise(
       m.gross_amount_paise,
       m.payment_rail,
       m.card_network,
@@ -940,13 +1225,60 @@ export function runThreeWayReconciliation(
       policy.gstRateBps,
       m.gateway,
     );
+    const { mdrBps, mdrPaise: expectedMdr, gstPaise: expectedGst, contractedMdrPaise, contractedGstPaise, feeBearer } =
+      feeCalc;
+    const convFee = m.convenience_fee_paise ?? 0;
+    const priorSettledGross = m.settled_gross_paise ?? 0;
     const expectedNet = m.gross_amount_paise - m.refund_amount_paise - expectedMdr - expectedGst;
     const txnMs = resolveAnchorTimestampMs(m.txn_timestamp, safeCutoffMs);
 
     // 1) Missing in Gateway or Day T -> T+1 Timing Cutoff Delay
     if (gwList.length === 0) {
-      const ageHours = (safeCutoffMs - txnMs) / (3600 * 1000);
+      if (priorSettledGross > 0 && priorSettledGross < m.gross_amount_paise - tolerance) {
+        // Already partially settled in a prior run; remaining balance still awaiting capture
+        const remainingPaise = m.gross_amount_paise - priorSettledGross;
+        orderClearingUpdates.push({
+          orderId,
+          clearingStatus: 'PARTIALLY_SETTLED',
+          settledGrossPaise: priorSettledGross,
+        });
+        const sla = calculateSlaAssignment('PARTIAL_CAPTURE_PENDING', 0, txnMs);
+        exceptions.push({
+          id: `EXC-PARTIAL-${orderId}`,
+          order_id: orderId,
+          utr_numbers: [],
+          gateway: m.gateway,
+          payment_rail: m.payment_rail,
+          card_network: m.card_network,
+          exception_type: 'PARTIAL_CAPTURE_PENDING',
+          exposure_side: 'TIMING_ONLY',
+          applied_mdr_bps: mdrBps,
+          merchant_record: m,
+          gateway_records: [],
+          bank_records: [],
+          expected_mdr_paise: expectedMdr,
+          expected_gst_paise: expectedGst,
+          expected_net_paise: expectedNet,
+          actual_mdr_paise: 0,
+          actual_gst_paise: 0,
+          actual_net_settled_paise: 0,
+          bank_credited_paise: 0,
+          fee_variance_paise: 0,
+          bank_variance_paise: 0,
+          financial_variance_paise: 0,
+          exposure_paise: 0,
+          pending_timing_paise: remainingPaise,
+          deterministic_reason: `Partial capture in progress: ${formatINR(priorSettledGross)} already settled of ${formatINR(m.gross_amount_paise)} authorized. Remaining ${formatINR(remainingPaise)} carried forward in PARTIALLY_SETTLED pool.`,
+          sla_severity: sla.severity,
+          sla_hours: sla.slaHours,
+          sla_deadline_at: sla.deadlineIso,
+          detected_at: new Date(txnMs).toISOString(),
+          workflow_status: 'Open',
+        });
+        continue;
+      }
 
+      const ageHours = (safeCutoffMs - txnMs) / (3600 * 1000);
       if (ageHours <= policy.slaCutoffHours) {
         orderClearingUpdates.push({ orderId, clearingStatus: 'CAPTURED_UNSETTLED' });
         const sla = calculateSlaAssignment('TIMING_CUTOFF_DELAY', 0, txnMs);
@@ -1022,50 +1354,106 @@ export function runThreeWayReconciliation(
       continue;
     }
 
-    // 2) Duplicate SALE Settlement (Note: separate REFUND rows are NOT in gwList!)
-    if (gwList.length > 1) {
+    // Aggregate across 1 or more gateway SALE rows (Audit #13: multi-capture & partial capture support!)
+    const allOrderGwRows = [...gwList, ...refundList];
+    const batchSaleGross = gwList.reduce((s, r) => s + r.gross_amount_paise, 0);
+    const batchSaleMdr = gwList.reduce((s, r) => s + r.mdr_fee_paise, 0);
+    const batchSaleGst = gwList.reduce((s, r) => s + r.gst_on_mdr_paise, 0);
+    const batchSaleInlineRefund = gwList.reduce((s, r) => s + r.refund_amount_paise, 0);
+    const asyncRefundTotal = refundList.reduce(
+      (s, r) => s + (r.refund_amount_paise > 0 ? r.refund_amount_paise : Math.abs(r.net_settled_paise)),
+      0,
+    );
+    const totalGwRefund = batchSaleInlineRefund + asyncRefundTotal;
+    const combinedGwNet =
+      gwList.reduce((s, r) => s + r.net_settled_paise, 0) +
+      refundList.reduce((s, r) => s + r.net_settled_paise, 0);
+    const combinedUtrs = Array.from(new Set(allOrderGwRows.map((r) => r.utr_number.trim()).filter(Boolean)));
+    const primaryGw = gwList[0];
+    const anchorMs = resolveAnchorTimestampMs(primaryGw.settlement_date, safeCutoffMs);
+
+    // Audit #12: Resolve expected gross & fee basis for customer-borne convenience fees vs merchant-borne MDR
+    const surchargeBase = convFee > 0 ? convFee : contractedMdrPaise + contractedGstPaise;
+    let effectiveExpectedGross = m.gross_amount_paise;
+    let effectiveExpectedMdr = expectedMdr;
+    let effectiveExpectedGst = expectedGst;
+    let effectiveExpectedNet = expectedNet;
+    let isConvenienceFeeGrossInflated = false;
+
+    if (feeBearer === 'CUSTOMER') {
+      const inflatedTarget = m.gross_amount_paise + surchargeBase;
+      if (Math.abs(priorSettledGross + batchSaleGross - inflatedTarget) <= tolerance) {
+        // Pattern A: Gateway gross includes customer-paid convenience fee surcharge & deducts contracted MDR+GST
+        isConvenienceFeeGrossInflated = true;
+        effectiveExpectedGross = inflatedTarget;
+        effectiveExpectedMdr = contractedMdrPaise;
+        effectiveExpectedGst = contractedGstPaise;
+        effectiveExpectedNet = inflatedTarget - m.refund_amount_paise - contractedMdrPaise - contractedGstPaise;
+      } else if (
+        Math.abs(priorSettledGross + batchSaleGross - m.gross_amount_paise) <= tolerance &&
+        batchSaleMdr <= tolerance &&
+        batchSaleGst <= tolerance
+      ) {
+        // Pattern B: Gateway netted surcharge off-ledger and remitted full merchant gross with 0 MDR/GST
+        effectiveExpectedGross = m.gross_amount_paise;
+        effectiveExpectedMdr = 0;
+        effectiveExpectedGst = 0;
+        effectiveExpectedNet = m.gross_amount_paise - m.refund_amount_paise;
+      } else if (
+        convFee > 0 &&
+        Math.abs(priorSettledGross + batchSaleGross - m.gross_amount_paise) <= tolerance &&
+        Math.abs(batchSaleMdr + batchSaleGst - convFee) <= tolerance
+      ) {
+        // Pattern C: Merchant gross already included convenience_fee_paise & gateway deducted contracted MDR+GST
+        effectiveExpectedGross = m.gross_amount_paise;
+        effectiveExpectedMdr = contractedMdrPaise;
+        effectiveExpectedGst = contractedGstPaise;
+        effectiveExpectedNet = m.gross_amount_paise - m.refund_amount_paise - contractedMdrPaise - contractedGstPaise;
+      }
+    }
+
+    const cumulativeSaleGross = priorSettledGross + batchSaleGross;
+    const isOverCapturedDuplicate =
+      (gwList.length > 1 || priorSettledGross > 0) &&
+      cumulativeSaleGross > effectiveExpectedGross + tolerance;
+
+    // 2) True Duplicate SALE Settlement (Audit #13: only when cumulative captured gross EXCEEDS order gross!)
+    if (isOverCapturedDuplicate) {
       orderClearingUpdates.push({ orderId, clearingStatus: 'EXCEPTION_HOLD' });
-      gwList.forEach((g) =>
+      allOrderGwRows.forEach((g) =>
         gatewayClearingUpdates.push({ settlementId: g.settlement_id, clearingStatus: 'EXCEPTION_HOLD' }),
       );
-      const actualMdr = gwList.reduce((s, r) => s + r.mdr_fee_paise, 0);
-      const actualGst = gwList.reduce((s, r) => s + r.gst_on_mdr_paise, 0);
-      const actualNet =
-        gwList.reduce((s, r) => s + r.net_settled_paise, 0) +
-        refundList.reduce((s, r) => s + r.net_settled_paise, 0);
-      const variance = actualNet - expectedNet;
-      const utrs = Array.from(new Set([...gwList, ...refundList].map((r) => r.utr_number).filter(Boolean)));
-      const bankRecs = utrs.flatMap((u) => bankByUtr.get(u) ?? []);
+      const variance = combinedGwNet - effectiveExpectedNet;
+      const bankRecs = combinedUtrs.flatMap((u) => bankByUtr.get(u) ?? []);
       const bankCredited = bankRecs.reduce((s, b) => s + b.credit_paise - b.debit_paise, 0);
-      const anchorMs = resolveAnchorTimestampMs(gwList[0].settlement_date, safeCutoffMs);
       const sla = calculateSlaAssignment('DUPLICATE_DEBIT', Math.abs(variance), anchorMs);
 
       exceptions.push({
         id: `EXC-DUP-${orderId}`,
         order_id: orderId,
-        utr_numbers: utrs,
-        gateway: gwList[0].gateway,
+        utr_numbers: combinedUtrs,
+        gateway: primaryGw.gateway,
         payment_rail: m.payment_rail,
         card_network: m.card_network,
         exception_type: 'DUPLICATE_DEBIT',
         exposure_side: 'UNALLOCATED_CASH_LIABILITY',
         applied_mdr_bps: mdrBps,
         merchant_record: m,
-        gateway_records: [...gwList, ...refundList],
+        gateway_records: allOrderGwRows,
         bank_records: bankRecs,
-        expected_mdr_paise: expectedMdr,
-        expected_gst_paise: expectedGst,
-        expected_net_paise: expectedNet,
-        actual_mdr_paise: actualMdr,
-        actual_gst_paise: actualGst,
-        actual_net_settled_paise: actualNet,
+        expected_mdr_paise: effectiveExpectedMdr,
+        expected_gst_paise: effectiveExpectedGst,
+        expected_net_paise: effectiveExpectedNet,
+        actual_mdr_paise: batchSaleMdr,
+        actual_gst_paise: batchSaleGst,
+        actual_net_settled_paise: combinedGwNet,
         bank_credited_paise: bankCredited,
-        fee_variance_paise: expectedMdr + expectedGst - (actualMdr + actualGst),
+        fee_variance_paise: effectiveExpectedMdr + effectiveExpectedGst - (batchSaleMdr + batchSaleGst),
         bank_variance_paise: 0,
         financial_variance_paise: variance,
         exposure_paise: Math.abs(variance),
         pending_timing_paise: 0,
-        deterministic_reason: `Order settled ${gwList.length} times as SALE across distinct UTRs (${utrs.join(', ') || 'NONE'}). Total gateway net ${formatINR(actualNet)} vs expected ${formatINR(expectedNet)} (${formatSignedINR(variance)}).`,
+        deterministic_reason: `Order over-settled across ${gwList.length} SALE rows (cumulative gross ${formatINR(cumulativeSaleGross)} vs order gross ${formatINR(effectiveExpectedGross)}) on UTRs (${combinedUtrs.join(', ') || 'NONE'}). Net variance: ${formatSignedINR(variance)}.`,
         sla_severity: sla.severity,
         sla_hours: sla.slaHours,
         sla_deadline_at: sla.deadlineIso,
@@ -1075,31 +1463,55 @@ export function runThreeWayReconciliation(
       continue;
     }
 
-    // Single gateway SALE row + optional first-class asynchronous REFUND rows (Audit #5)
-    const gw = gwList[0];
-    const allOrderGwRows = [gw, ...refundList];
-    const asyncRefundTotal = refundList.reduce(
-      (s, r) => s + (r.refund_amount_paise > 0 ? r.refund_amount_paise : Math.abs(r.net_settled_paise)),
-      0,
-    );
-    const totalGwRefund = gw.refund_amount_paise + asyncRefundTotal;
-    const combinedGwNet =
-      gw.net_settled_paise + refundList.reduce((s, r) => s + r.net_settled_paise, 0);
-    const combinedUtrs = Array.from(new Set(allOrderGwRows.map((r) => r.utr_number.trim()).filter(Boolean)));
+    // 3) Audit #13: Partial Capture (cumulativeSaleGross < effectiveExpectedGross - tolerance)
+    const isPartialCapture =
+      cumulativeSaleGross > 0 && cumulativeSaleGross < effectiveExpectedGross - tolerance;
 
-    const grossDiff = gw.gross_amount_paise - m.gross_amount_paise;
+    // For partial or multi-capture, compute expected fees proportionally on batchSaleGross!
+    let targetExpectedMdr = effectiveExpectedMdr;
+    let targetExpectedGst = effectiveExpectedGst;
+    let targetExpectedNet = effectiveExpectedNet;
+    const effectiveTolerance = Math.max(tolerance, gwList.length * Math.max(tolerance, 2));
+
+    if (isPartialCapture || priorSettledGross > 0 || gwList.length > 1) {
+      let sumRowMdr = 0;
+      let sumRowGst = 0;
+      for (const row of gwList) {
+        const rowFee = calculateExpectedFeesPaise(
+          row.gross_amount_paise,
+          m.payment_rail,
+          m.card_network,
+          m.txn_timestamp,
+          rules,
+          policy.gstRateBps,
+          m.gateway,
+        );
+        if (feeBearer === 'CUSTOMER' && isConvenienceFeeGrossInflated) {
+          sumRowMdr += rowFee.contractedMdrPaise;
+          sumRowGst += rowFee.contractedGstPaise;
+        } else {
+          sumRowMdr += rowFee.mdrPaise;
+          sumRowGst += rowFee.gstPaise;
+        }
+      }
+      targetExpectedMdr = sumRowMdr;
+      targetExpectedGst = sumRowGst;
+      targetExpectedNet = batchSaleGross - totalGwRefund - targetExpectedMdr - targetExpectedGst;
+    }
+
+    const grossDiff = isPartialCapture ? 0 : cumulativeSaleGross - effectiveExpectedGross;
     const refundDiff = totalGwRefund - m.refund_amount_paise;
-    const feeDiff = expectedMdr + expectedGst - (gw.mdr_fee_paise + gw.gst_on_mdr_paise);
-    const netVariance = combinedGwNet - expectedNet;
-    const anchorMs = resolveAnchorTimestampMs(gw.settlement_date, safeCutoffMs);
+    const feeDiff = targetExpectedMdr + targetExpectedGst - (batchSaleMdr + batchSaleGst);
+    const netVariance = combinedGwNet - targetExpectedNet;
 
-    // 3) Gross Amount Mismatch or Asynchronous Refund Mismatch (Audit #5)
-    if (Math.abs(grossDiff) > tolerance || Math.abs(refundDiff) > tolerance) {
+    // 3b) Gross Amount Mismatch or Asynchronous Refund Mismatch
+    if (Math.abs(grossDiff) > effectiveTolerance || Math.abs(refundDiff) > tolerance) {
       orderClearingUpdates.push({ orderId, clearingStatus: 'EXCEPTION_HOLD' });
       allOrderGwRows.forEach((g) =>
         gatewayClearingUpdates.push({ settlementId: g.settlement_id, clearingStatus: 'EXCEPTION_HOLD' }),
       );
-      const isPureRefundMismatch = Math.abs(grossDiff) <= tolerance && Math.abs(refundDiff) > tolerance && refundList.length > 0;
+      const isPureRefundMismatch =
+        Math.abs(grossDiff) <= effectiveTolerance && Math.abs(refundDiff) > tolerance && refundList.length > 0;
       const excType: ExceptionType = isPureRefundMismatch ? 'REFUND_MISMATCH' : 'AMOUNT_MISMATCH';
       const bankRecs = combinedUtrs.flatMap((u) => bankByUtr.get(u) ?? []);
       const bankCredited = bankRecs.reduce((s, b) => s + b.credit_paise - b.debit_paise, 0);
@@ -1109,7 +1521,7 @@ export function runThreeWayReconciliation(
         id: `EXC-${isPureRefundMismatch ? 'REF' : 'AMT'}-${orderId}`,
         order_id: orderId,
         utr_numbers: combinedUtrs,
-        gateway: gw.gateway,
+        gateway: primaryGw.gateway,
         payment_rail: m.payment_rail,
         card_network: m.card_network,
         exception_type: excType,
@@ -1118,11 +1530,11 @@ export function runThreeWayReconciliation(
         merchant_record: m,
         gateway_records: allOrderGwRows,
         bank_records: bankRecs,
-        expected_mdr_paise: expectedMdr,
-        expected_gst_paise: expectedGst,
-        expected_net_paise: expectedNet,
-        actual_mdr_paise: gw.mdr_fee_paise,
-        actual_gst_paise: gw.gst_on_mdr_paise,
+        expected_mdr_paise: targetExpectedMdr,
+        expected_gst_paise: targetExpectedGst,
+        expected_net_paise: targetExpectedNet,
+        actual_mdr_paise: batchSaleMdr,
+        actual_gst_paise: batchSaleGst,
         actual_net_settled_paise: combinedGwNet,
         bank_credited_paise: bankCredited,
         fee_variance_paise: feeDiff,
@@ -1132,7 +1544,7 @@ export function runThreeWayReconciliation(
         pending_timing_paise: 0,
         deterministic_reason: isPureRefundMismatch
           ? `Asynchronous refund mismatch: Merchant recorded refund ${formatINR(m.refund_amount_paise)} vs Gateway total refunds ${formatINR(totalGwRefund)} across ${refundList.length} refund row(s). Net variance: ${formatSignedINR(netVariance)}.`
-          : `Gross/Refund mismatch: Merchant gross ${formatINR(m.gross_amount_paise)} / refund ${formatINR(m.refund_amount_paise)} vs Gateway gross ${formatINR(gw.gross_amount_paise)} / refund ${formatINR(totalGwRefund)}. Net variance: ${formatSignedINR(netVariance)}.`,
+          : `Gross/Refund mismatch: Merchant gross ${formatINR(effectiveExpectedGross)} / refund ${formatINR(m.refund_amount_paise)} vs Gateway gross ${formatINR(cumulativeSaleGross)} / refund ${formatINR(totalGwRefund)}. Net variance: ${formatSignedINR(netVariance)}.`,
         sla_severity: sla.severity,
         sla_hours: sla.slaHours,
         sla_deadline_at: sla.deadlineIso,
@@ -1144,9 +1556,9 @@ export function runThreeWayReconciliation(
 
     // 4) Tiered MDR or 18% GST Variance
     if (
-      Math.abs(gw.mdr_fee_paise - expectedMdr) > tolerance ||
-      Math.abs(gw.gst_on_mdr_paise - expectedGst) > tolerance ||
-      Math.abs(netVariance) > tolerance
+      Math.abs(batchSaleMdr - targetExpectedMdr) > effectiveTolerance ||
+      Math.abs(batchSaleGst - targetExpectedGst) > effectiveTolerance ||
+      Math.abs(netVariance) > effectiveTolerance
     ) {
       orderClearingUpdates.push({ orderId, clearingStatus: 'EXCEPTION_HOLD' });
       allOrderGwRows.forEach((g) =>
@@ -1160,7 +1572,7 @@ export function runThreeWayReconciliation(
         id: `EXC-FEE-${orderId}`,
         order_id: orderId,
         utr_numbers: combinedUtrs,
-        gateway: gw.gateway,
+        gateway: primaryGw.gateway,
         payment_rail: m.payment_rail,
         card_network: m.card_network,
         exception_type: 'FEE_OR_GST_VARIANCE',
@@ -1169,11 +1581,11 @@ export function runThreeWayReconciliation(
         merchant_record: m,
         gateway_records: allOrderGwRows,
         bank_records: bankRecs,
-        expected_mdr_paise: expectedMdr,
-        expected_gst_paise: expectedGst,
-        expected_net_paise: expectedNet,
-        actual_mdr_paise: gw.mdr_fee_paise,
-        actual_gst_paise: gw.gst_on_mdr_paise,
+        expected_mdr_paise: targetExpectedMdr,
+        expected_gst_paise: targetExpectedGst,
+        expected_net_paise: targetExpectedNet,
+        actual_mdr_paise: batchSaleMdr,
+        actual_gst_paise: batchSaleGst,
         actual_net_settled_paise: combinedGwNet,
         bank_credited_paise: bankCredited,
         fee_variance_paise: feeDiff,
@@ -1181,7 +1593,7 @@ export function runThreeWayReconciliation(
         financial_variance_paise: netVariance,
         exposure_paise: Math.abs(netVariance),
         pending_timing_paise: 0,
-        deterministic_reason: `Fee/GST variance on ${gw.gateway.toUpperCase()} ${m.payment_rail} (${m.card_network}, rule ${(mdrBps / 100).toFixed(2)}%): Expected MDR ${formatINR(expectedMdr)} + GST ${formatINR(expectedGst)} vs Gateway MDR ${formatINR(gw.mdr_fee_paise)} + GST ${formatINR(gw.gst_on_mdr_paise)}. Net impact: ${formatSignedINR(netVariance)}.`,
+        deterministic_reason: `Fee/GST variance on ${primaryGw.gateway.toUpperCase()} ${m.payment_rail} (${m.card_network}, rule ${(mdrBps / 100).toFixed(2)}%${feeBearer === 'CUSTOMER' ? ' customer-borne' : ''}): Expected MDR ${formatINR(targetExpectedMdr)} + GST ${formatINR(targetExpectedGst)} vs Gateway MDR ${formatINR(batchSaleMdr)} + GST ${formatINR(batchSaleGst)}. Net impact: ${formatSignedINR(netVariance)}.`,
         sla_severity: sla.severity,
         sla_hours: sla.slaHours,
         sla_deadline_at: sla.deadlineIso,
@@ -1191,19 +1603,20 @@ export function runThreeWayReconciliation(
       continue;
     }
 
-    // 5) Audit Item #8: Blank Gateway UTR on settled row MUST NEVER silently pass as matched!
-    const saleUtr = gw.utr_number.trim();
-    if (!saleUtr) {
+    // 5 & 6) Audit #11: Leg-2 Verification across ALL UTRs (every SALE row AND every separate REFUND row!)
+    const leg2 = evaluateCombinedLeg2(allOrderGwRows);
+
+    if (leg2.state === 'BLANK_UTR') {
       orderClearingUpdates.push({ orderId, clearingStatus: 'EXCEPTION_HOLD' });
       allOrderGwRows.forEach((g) =>
         gatewayClearingUpdates.push({ settlementId: g.settlement_id, clearingStatus: 'EXCEPTION_HOLD' }),
       );
-      const sla = calculateSlaAssignment('BANK_CREDIT_MISSING', combinedGwNet, anchorMs);
+      const sla = calculateSlaAssignment('BANK_CREDIT_MISSING', Math.abs(combinedGwNet), anchorMs);
       exceptions.push({
         id: `EXC-BLANKUTR-${orderId}`,
         order_id: orderId,
-        utr_numbers: [],
-        gateway: gw.gateway,
+        utr_numbers: combinedUtrs,
+        gateway: primaryGw.gateway,
         payment_rail: m.payment_rail,
         card_network: m.card_network,
         exception_type: 'BANK_CREDIT_MISSING',
@@ -1212,19 +1625,19 @@ export function runThreeWayReconciliation(
         merchant_record: m,
         gateway_records: allOrderGwRows,
         bank_records: [],
-        expected_mdr_paise: expectedMdr,
-        expected_gst_paise: expectedGst,
-        expected_net_paise: expectedNet,
-        actual_mdr_paise: gw.mdr_fee_paise,
-        actual_gst_paise: gw.gst_on_mdr_paise,
+        expected_mdr_paise: targetExpectedMdr,
+        expected_gst_paise: targetExpectedGst,
+        expected_net_paise: targetExpectedNet,
+        actual_mdr_paise: batchSaleMdr,
+        actual_gst_paise: batchSaleGst,
         actual_net_settled_paise: combinedGwNet,
         bank_credited_paise: 0,
         fee_variance_paise: 0,
-        bank_variance_paise: -combinedGwNet,
-        financial_variance_paise: -combinedGwNet,
-        exposure_paise: Math.max(0, combinedGwNet),
+        bank_variance_paise: -Math.abs(combinedGwNet),
+        financial_variance_paise: -Math.abs(combinedGwNet),
+        exposure_paise: Math.abs(combinedGwNet),
         pending_timing_paise: 0,
-        deterministic_reason: `Gateway settlement ${gw.settlement_id} (${gw.gateway.toUpperCase()}) has a BLANK UTR number. Cannot verify Leg-2 bank cash receipt; quarantined from matched ledger.`,
+        deterministic_reason: `Gateway ${leg2.failingRow.entry_type} row ${leg2.failingRow.settlement_id} (${primaryGw.gateway.toUpperCase()}) has a BLANK UTR number. Cannot verify Leg-2 bank cash receipt; quarantined from matched ledger.`,
         sla_severity: sla.severity,
         sla_hours: sla.slaHours,
         sla_deadline_at: sla.deadlineIso,
@@ -1234,23 +1647,19 @@ export function runThreeWayReconciliation(
       continue;
     }
 
-    // 6) Leg 2: Bank Statement Verification by UTR (including Weekend/Holiday NEFT Grace + Full-Batch Quarantine!)
-    const utrInfo = utrBankStatus.get(saleUtr);
-
-    if (utrInfo && utrInfo.status === 'PENDING_BANK_GRACE') {
-      // Audit Item #1: Friday -> Monday NEFT/RTGS rolling carry-forward (NO false P0!)
+    if (leg2.state === 'PENDING_BANK_GRACE') {
       orderClearingUpdates.push({ orderId, clearingStatus: 'GATEWAY_SETTLED_PENDING_BANK' });
       allOrderGwRows.forEach((g) =>
         gatewayClearingUpdates.push({ settlementId: g.settlement_id, clearingStatus: 'GATEWAY_SETTLED_PENDING_BANK' }),
       );
       rollingPendingBankCount++;
-      rollingPendingBankPaise += combinedGwNet;
+      rollingPendingBankPaise += Math.max(0, combinedGwNet);
       const sla = calculateSlaAssignment('TIMING_CUTOFF_DELAY', 0, anchorMs);
       exceptions.push({
         id: `EXC-BANKWAIT-${orderId}`,
         order_id: orderId,
         utr_numbers: combinedUtrs,
-        gateway: gw.gateway,
+        gateway: primaryGw.gateway,
         payment_rail: m.payment_rail,
         card_network: m.card_network,
         exception_type: 'TIMING_CUTOFF_DELAY',
@@ -1259,19 +1668,19 @@ export function runThreeWayReconciliation(
         merchant_record: m,
         gateway_records: allOrderGwRows,
         bank_records: [],
-        expected_mdr_paise: expectedMdr,
-        expected_gst_paise: expectedGst,
-        expected_net_paise: expectedNet,
-        actual_mdr_paise: gw.mdr_fee_paise,
-        actual_gst_paise: gw.gst_on_mdr_paise,
+        expected_mdr_paise: targetExpectedMdr,
+        expected_gst_paise: targetExpectedGst,
+        expected_net_paise: targetExpectedNet,
+        actual_mdr_paise: batchSaleMdr,
+        actual_gst_paise: batchSaleGst,
         actual_net_settled_paise: combinedGwNet,
         bank_credited_paise: 0,
         fee_variance_paise: 0,
         bank_variance_paise: 0,
         financial_variance_paise: 0,
         exposure_paise: 0,
-        pending_timing_paise: Math.max(0, combinedGwNet),
-        deterministic_reason: `Leg 1 matched on ${gw.settlement_date}; Gateway UTR ${saleUtr} is inside ${bankGraceDays}-business-day Indian NEFT/RTGS banking window (carried forward as GATEWAY_SETTLED_PENDING_BANK).`,
+        pending_timing_paise: Math.abs(combinedGwNet),
+        deterministic_reason: `Leg 1 matched on ${leg2.failingRow.settlement_date}; Gateway ${leg2.failingRow.entry_type} UTR ${leg2.failingUtr} is inside ${bankGraceDays}-business-day Indian NEFT/RTGS banking window (carried forward as GATEWAY_SETTLED_PENDING_BANK).`,
         sla_severity: sla.severity,
         sla_hours: sla.slaHours,
         sla_deadline_at: sla.deadlineIso,
@@ -1281,17 +1690,18 @@ export function runThreeWayReconciliation(
       continue;
     }
 
-    if (!utrInfo || utrInfo.status === 'MISSING') {
+    if (leg2.state === 'MISSING') {
       orderClearingUpdates.push({ orderId, clearingStatus: 'EXCEPTION_HOLD' });
       allOrderGwRows.forEach((g) =>
         gatewayClearingUpdates.push({ settlementId: g.settlement_id, clearingStatus: 'EXCEPTION_HOLD' }),
       );
-      const sla = calculateSlaAssignment('BANK_CREDIT_MISSING', Math.max(0, combinedGwNet), anchorMs);
+      const missingExposure = Math.abs(leg2.failingRow.net_settled_paise || combinedGwNet);
+      const sla = calculateSlaAssignment('BANK_CREDIT_MISSING', missingExposure, anchorMs);
       exceptions.push({
         id: `EXC-BANKMISS-${orderId}`,
         order_id: orderId,
         utr_numbers: combinedUtrs,
-        gateway: gw.gateway,
+        gateway: primaryGw.gateway,
         payment_rail: m.payment_rail,
         card_network: m.card_network,
         exception_type: 'BANK_CREDIT_MISSING',
@@ -1300,19 +1710,19 @@ export function runThreeWayReconciliation(
         merchant_record: m,
         gateway_records: allOrderGwRows,
         bank_records: [],
-        expected_mdr_paise: expectedMdr,
-        expected_gst_paise: expectedGst,
-        expected_net_paise: expectedNet,
-        actual_mdr_paise: gw.mdr_fee_paise,
-        actual_gst_paise: gw.gst_on_mdr_paise,
+        expected_mdr_paise: targetExpectedMdr,
+        expected_gst_paise: targetExpectedGst,
+        expected_net_paise: targetExpectedNet,
+        actual_mdr_paise: batchSaleMdr,
+        actual_gst_paise: batchSaleGst,
         actual_net_settled_paise: combinedGwNet,
         bank_credited_paise: 0,
         fee_variance_paise: 0,
-        bank_variance_paise: -combinedGwNet,
-        financial_variance_paise: -combinedGwNet,
-        exposure_paise: Math.max(0, combinedGwNet),
+        bank_variance_paise: -missingExposure,
+        financial_variance_paise: -missingExposure,
+        exposure_paise: missingExposure,
         pending_timing_paise: 0,
-        deterministic_reason: `Leg 1 matched, but Gateway UTR ${saleUtr} (${formatINR(combinedGwNet)} on ${gw.gateway.toUpperCase()}, settled ${gw.settlement_date}) exceeded ${bankGraceDays}-business-day bank grace window with NO credit in bank statement.`,
+        deterministic_reason: `Leg 1 matched, but Gateway ${leg2.failingRow.entry_type} UTR ${leg2.failingUtr} (${formatSignedINR(leg2.failingRow.net_settled_paise)} on ${primaryGw.gateway.toUpperCase()}, settled ${leg2.failingRow.settlement_date}) exceeded ${bankGraceDays}-business-day bank grace window with NO bank statement entry.`,
         sla_severity: sla.severity,
         sla_hours: sla.slaHours,
         sla_deadline_at: sla.deadlineIso,
@@ -1322,16 +1732,15 @@ export function runThreeWayReconciliation(
       continue;
     }
 
-    // Audit Item #8: Quarantine EVERY order under a short/mismatched batched UTR!
-    // Never allow orders #2..#N in a short-credited bulk UTR to enter matched_ledger or ERP journals!
-    if (utrInfo.status === 'MISMATCH') {
+    if (leg2.state === 'MISMATCH' && leg2.failingInfo) {
       orderClearingUpdates.push({ orderId, clearingStatus: 'EXCEPTION_HOLD' });
       allOrderGwRows.forEach((g) =>
         gatewayClearingUpdates.push({ settlementId: g.settlement_id, clearingStatus: 'EXCEPTION_HOLD' }),
       );
-      const isPrimary = !bankMismatchPrimaryRecorded.has(saleUtr);
-      bankMismatchPrimaryRecorded.add(saleUtr);
-      const bankVar = utrInfo.variancePaise;
+      const mismatchUtr = leg2.failingUtr;
+      const isPrimary = !bankMismatchPrimaryRecorded.has(mismatchUtr);
+      bankMismatchPrimaryRecorded.add(mismatchUtr);
+      const bankVar = leg2.failingInfo.variancePaise;
       const reportedVariance = isPrimary ? bankVar : 0;
       const reportedExposure = isPrimary ? Math.abs(bankVar) : 0;
       const sla = calculateSlaAssignment('BANK_AMOUNT_MISMATCH', Math.abs(bankVar), anchorMs);
@@ -1340,7 +1749,7 @@ export function runThreeWayReconciliation(
         id: `EXC-BANKAMT-${orderId}`,
         order_id: orderId,
         utr_numbers: combinedUtrs,
-        gateway: gw.gateway,
+        gateway: primaryGw.gateway,
         payment_rail: m.payment_rail,
         card_network: m.card_network,
         exception_type: 'BANK_AMOUNT_MISMATCH',
@@ -1348,22 +1757,22 @@ export function runThreeWayReconciliation(
         applied_mdr_bps: mdrBps,
         merchant_record: m,
         gateway_records: allOrderGwRows,
-        bank_records: utrInfo.bankRecords,
-        expected_mdr_paise: expectedMdr,
-        expected_gst_paise: expectedGst,
-        expected_net_paise: expectedNet,
-        actual_mdr_paise: gw.mdr_fee_paise,
-        actual_gst_paise: gw.gst_on_mdr_paise,
+        bank_records: leg2.failingInfo.bankRecords,
+        expected_mdr_paise: targetExpectedMdr,
+        expected_gst_paise: targetExpectedGst,
+        expected_net_paise: targetExpectedNet,
+        actual_mdr_paise: batchSaleMdr,
+        actual_gst_paise: batchSaleGst,
         actual_net_settled_paise: combinedGwNet,
-        bank_credited_paise: utrInfo.bankCreditPaise,
+        bank_credited_paise: leg2.failingInfo.bankCreditPaise,
         fee_variance_paise: 0,
         bank_variance_paise: reportedVariance,
         financial_variance_paise: reportedVariance,
         exposure_paise: reportedExposure,
         pending_timing_paise: 0,
         deterministic_reason: isPrimary
-          ? `Gateway batch UTR ${saleUtr} reported total payout ${formatINR(utrInfo.expectedUtrPaise)}, but bank statement credited ${formatINR(utrInfo.bankCreditPaise)} (variance ${formatSignedINR(bankVar)}). All orders under this UTR are quarantined from matched ledger & ERP journals.`
-          : `Quarantined sibling order under short-credited batch UTR ${saleUtr} (UTR variance ${formatSignedINR(bankVar)} tracked on primary UTR record). Excluded from matched ledger & ERP journals until bank credit clears.`,
+          ? `Gateway ${leg2.failingRow.entry_type} batch UTR ${mismatchUtr} reported total payout ${formatSignedINR(leg2.failingInfo.expectedUtrPaise)}, but bank statement posted ${formatSignedINR(leg2.failingInfo.bankCreditPaise)} (variance ${formatSignedINR(bankVar)}). All orders under this UTR are quarantined from matched ledger & ERP journals.`
+          : `Quarantined sibling order under mismatched batch UTR ${mismatchUtr} (UTR variance ${formatSignedINR(bankVar)} tracked on primary UTR record). Excluded from matched ledger & ERP journals until bank credit clears.`,
         sla_severity: sla.severity,
         sla_hours: sla.slaHours,
         sla_deadline_at: sla.deadlineIso,
@@ -1373,40 +1782,154 @@ export function runThreeWayReconciliation(
       continue;
     }
 
-    // Verified 3-Way Match!
-    orderClearingUpdates.push({ orderId, clearingStatus: 'THREE_WAY_MATCHED' });
+    // Verified 3-Way Match (Full OR Valid Multi-Capture OR Valid Partial Capture)!
     allOrderGwRows.forEach((g) =>
       gatewayClearingUpdates.push({ settlementId: g.settlement_id, clearingStatus: 'THREE_WAY_MATCHED' }),
     );
-    const bankFirst = utrInfo.bankRecords[0];
-    matched.push({
-      order_id: orderId,
-      merchant_txn_id: m.merchant_txn_id,
-      settlement_id: gw.settlement_id,
-      utr_number: saleUtr,
-      gateway: gw.gateway,
-      payment_rail: m.payment_rail,
-      card_network: m.card_network,
-      applied_mdr_bps: mdrBps,
-      gross_amount_paise: m.gross_amount_paise,
-      refund_amount_paise: m.refund_amount_paise,
-      expected_mdr_paise: expectedMdr,
-      expected_gst_paise: expectedGst,
-      actual_mdr_paise: gw.mdr_fee_paise,
-      actual_gst_paise: gw.gst_on_mdr_paise,
-      expected_net_paise: expectedNet,
-      actual_net_settled_paise: combinedGwNet,
-      variance_paise: netVariance,
-      bank_txn_id: bankFirst?.bank_txn_id ?? 'BATCH-VERIFIED',
-      bank_value_date: bankFirst?.value_date ?? gw.settlement_date,
-      bank_utr_credit_paise: utrInfo.bankCreditPaise,
-      three_way_verified: true,
-      txn_timestamp: m.txn_timestamp,
-      settlement_date: gw.settlement_date,
-    });
+    const refundFirst = refundList[0];
+    const saleUtrInfo = utrBankStatus.get(primaryGw.utr_number.trim());
+    const bankFirst = saleUtrInfo?.bankRecords[0];
+
+    if (gwList.length === 1) {
+      matched.push({
+        order_id: orderId,
+        merchant_txn_id: m.merchant_txn_id,
+        settlement_id: primaryGw.settlement_id,
+        utr_number: primaryGw.utr_number.trim(),
+        refund_settlement_id: refundFirst?.settlement_id,
+        refund_utr_number: refundFirst?.utr_number.trim() || undefined,
+        gateway: primaryGw.gateway,
+        payment_rail: m.payment_rail,
+        card_network: m.card_network,
+        applied_mdr_bps: mdrBps,
+        gross_amount_paise: batchSaleGross,
+        refund_amount_paise: totalGwRefund,
+        convenience_fee_paise: isConvenienceFeeGrossInflated ? surchargeBase : convFee,
+        expected_mdr_paise: targetExpectedMdr,
+        expected_gst_paise: targetExpectedGst,
+        actual_mdr_paise: batchSaleMdr,
+        actual_gst_paise: batchSaleGst,
+        expected_net_paise: targetExpectedNet,
+        actual_net_settled_paise: combinedGwNet,
+        variance_paise: netVariance,
+        bank_txn_id: bankFirst?.bank_txn_id ?? 'BATCH-VERIFIED',
+        bank_account: bankFirst?.bank_account ?? '',
+        bank_value_date: bankFirst?.value_date ?? primaryGw.settlement_date,
+        bank_utr_credit_paise: saleUtrInfo?.bankCreditPaise ?? 0,
+        three_way_verified: true,
+        txn_timestamp: m.txn_timestamp,
+        settlement_date: primaryGw.settlement_date,
+      });
+    } else {
+      // Multi-capture / split settlement: emit one verified matched ledger entry per settlement_id
+      gwList.forEach((gw, idx) => {
+        const rowUtrInfo = utrBankStatus.get(gw.utr_number.trim());
+        const rowBank = rowUtrInfo?.bankRecords[0];
+        const rowFee = calculateExpectedFeesPaise(
+          gw.gross_amount_paise,
+          m.payment_rail,
+          m.card_network,
+          m.txn_timestamp,
+          rules,
+          policy.gstRateBps,
+          m.gateway,
+        );
+        const attachRefund = idx === 0 ? asyncRefundTotal : 0;
+        const rowRefund = gw.refund_amount_paise + attachRefund;
+        const rowNet =
+          gw.net_settled_paise +
+          (idx === 0 ? refundList.reduce((s, r) => s + r.net_settled_paise, 0) : 0);
+        const rowExpMdr =
+          feeBearer === 'CUSTOMER' && isConvenienceFeeGrossInflated
+            ? rowFee.contractedMdrPaise
+            : rowFee.mdrPaise;
+        const rowExpGst =
+          feeBearer === 'CUSTOMER' && isConvenienceFeeGrossInflated
+            ? rowFee.contractedGstPaise
+            : rowFee.gstPaise;
+        const rowExpNet = gw.gross_amount_paise - rowRefund - rowExpMdr - rowExpGst;
+        matched.push({
+          order_id: orderId,
+          merchant_txn_id: m.merchant_txn_id,
+          settlement_id: gw.settlement_id,
+          utr_number: gw.utr_number.trim(),
+          refund_settlement_id: idx === 0 ? refundFirst?.settlement_id : undefined,
+          refund_utr_number: idx === 0 ? (refundFirst?.utr_number.trim() || undefined) : undefined,
+          gateway: gw.gateway,
+          payment_rail: m.payment_rail,
+          card_network: m.card_network,
+          applied_mdr_bps: mdrBps,
+          gross_amount_paise: gw.gross_amount_paise,
+          refund_amount_paise: rowRefund,
+          convenience_fee_paise: idx === 0 ? (isConvenienceFeeGrossInflated ? surchargeBase : convFee) : 0,
+          expected_mdr_paise: rowExpMdr,
+          expected_gst_paise: rowExpGst,
+          actual_mdr_paise: gw.mdr_fee_paise,
+          actual_gst_paise: gw.gst_on_mdr_paise,
+          expected_net_paise: rowExpNet,
+          actual_net_settled_paise: rowNet,
+          variance_paise: rowNet - rowExpNet,
+          bank_txn_id: rowBank?.bank_txn_id ?? 'BATCH-VERIFIED',
+          bank_account: rowBank?.bank_account ?? '',
+          bank_value_date: rowBank?.value_date ?? gw.settlement_date,
+          bank_utr_credit_paise: rowUtrInfo?.bankCreditPaise ?? 0,
+          three_way_verified: true,
+          txn_timestamp: m.txn_timestamp,
+          settlement_date: gw.settlement_date,
+        });
+      });
+    }
+
+    if (isPartialCapture) {
+      const remainingPaise = effectiveExpectedGross - cumulativeSaleGross;
+      orderClearingUpdates.push({
+        orderId,
+        clearingStatus: 'PARTIALLY_SETTLED',
+        settledGrossPaise: cumulativeSaleGross,
+      });
+      const sla = calculateSlaAssignment('PARTIAL_CAPTURE_PENDING', 0, anchorMs);
+      exceptions.push({
+        id: `EXC-PARTIAL-${orderId}`,
+        order_id: orderId,
+        utr_numbers: combinedUtrs,
+        gateway: primaryGw.gateway,
+        payment_rail: m.payment_rail,
+        card_network: m.card_network,
+        exception_type: 'PARTIAL_CAPTURE_PENDING',
+        exposure_side: 'TIMING_ONLY',
+        applied_mdr_bps: mdrBps,
+        merchant_record: m,
+        gateway_records: allOrderGwRows,
+        bank_records: saleUtrInfo?.bankRecords ?? [],
+        expected_mdr_paise: targetExpectedMdr,
+        expected_gst_paise: targetExpectedGst,
+        expected_net_paise: targetExpectedNet,
+        actual_mdr_paise: batchSaleMdr,
+        actual_gst_paise: batchSaleGst,
+        actual_net_settled_paise: combinedGwNet,
+        bank_credited_paise: saleUtrInfo?.bankCreditPaise ?? 0,
+        fee_variance_paise: 0,
+        bank_variance_paise: 0,
+        financial_variance_paise: 0,
+        exposure_paise: 0,
+        pending_timing_paise: remainingPaise,
+        deterministic_reason: `Partial capture verified (${formatINR(cumulativeSaleGross)} of ${formatINR(effectiveExpectedGross)} settled & booked). Remaining ${formatINR(remainingPaise)} carried forward in PARTIALLY_SETTLED clearing pool.`,
+        sla_severity: sla.severity,
+        sla_hours: sla.slaHours,
+        sla_deadline_at: sla.deadlineIso,
+        detected_at: new Date(anchorMs).toISOString(),
+        workflow_status: 'Open',
+      });
+    } else {
+      orderClearingUpdates.push({
+        orderId,
+        clearingStatus: 'THREE_WAY_MATCHED',
+        settledGrossPaise: cumulativeSaleGross,
+      });
+    }
   }
 
-  // Step D: Orphan Gateway SALE rows OR Non-Captured Merchant Order erroneously settled (Audit #7)
+  // Step D: Orphan Gateway SALE rows OR Non-Captured Merchant Order erroneously settled
   for (const [orderId, gwList] of gwSalesByOrder.entries()) {
     if (duplicateMerchantOrders.has(orderId)) continue;
     const nonCaptured = nonCapturedOrders.get(orderId);
@@ -1497,6 +2020,191 @@ export function runThreeWayReconciliation(
     });
   }
 
+  // Step D2 (Audit #11): Standalone / Prior-Period Gateway REFUND rows whose original order already settled earlier!
+  for (const [orderId, refundList] of gwRefundsByOrder.entries()) {
+    if (merchantByOrder.has(orderId)) continue;
+    const leg2 = evaluateCombinedLeg2(refundList);
+    const firstRef = refundList[0];
+    const totalRefAmt = refundList.reduce(
+      (s, r) => s + (r.refund_amount_paise > 0 ? r.refund_amount_paise : Math.abs(r.net_settled_paise)),
+      0,
+    );
+    const totalRefNet = refundList.reduce((s, r) => s + r.net_settled_paise, 0);
+    const anchorMs = resolveAnchorTimestampMs(firstRef.settlement_date, safeCutoffMs);
+
+    if (leg2.state === 'BLANK_UTR' || leg2.state === 'MISSING') {
+      refundList.forEach((r) =>
+        gatewayClearingUpdates.push({ settlementId: r.settlement_id, clearingStatus: 'EXCEPTION_HOLD' }),
+      );
+      const sla = calculateSlaAssignment('BANK_CREDIT_MISSING', Math.abs(totalRefNet), anchorMs);
+      exceptions.push({
+        id: `EXC-REF-BANKMISS-${orderId}`,
+        order_id: orderId,
+        utr_numbers: leg2.utrs,
+        gateway: firstRef.gateway,
+        payment_rail: firstRef.payment_rail,
+        card_network: firstRef.card_network,
+        exception_type: 'BANK_CREDIT_MISSING',
+        exposure_side: 'RECEIVABLE_AT_RISK',
+        applied_mdr_bps: 0,
+        merchant_record: null,
+        gateway_records: refundList,
+        bank_records: [],
+        expected_mdr_paise: 0,
+        expected_gst_paise: 0,
+        expected_net_paise: totalRefNet,
+        actual_mdr_paise: 0,
+        actual_gst_paise: 0,
+        actual_net_settled_paise: totalRefNet,
+        bank_credited_paise: 0,
+        fee_variance_paise: 0,
+        bank_variance_paise: -totalRefNet,
+        financial_variance_paise: -totalRefNet,
+        exposure_paise: Math.abs(totalRefNet),
+        pending_timing_paise: 0,
+        deterministic_reason:
+          leg2.state === 'BLANK_UTR'
+            ? `Prior-period standalone REFUND ${leg2.failingRow.settlement_id} (${formatINR(totalRefAmt)}) has a BLANK UTR. Quarantined from ERP posting.`
+            : `Prior-period standalone REFUND UTR ${leg2.failingUtr} (${formatSignedINR(totalRefNet)}) exceeded ${bankGraceDays}-business-day bank grace window with NO bank statement entry.`,
+        sla_severity: sla.severity,
+        sla_hours: sla.slaHours,
+        sla_deadline_at: sla.deadlineIso,
+        detected_at: new Date(anchorMs).toISOString(),
+        workflow_status: 'Open',
+      });
+      continue;
+    }
+
+    if (leg2.state === 'PENDING_BANK_GRACE') {
+      refundList.forEach((r) =>
+        gatewayClearingUpdates.push({
+          settlementId: r.settlement_id,
+          clearingStatus: 'GATEWAY_SETTLED_PENDING_BANK',
+        }),
+      );
+      rollingPendingBankCount++;
+      const sla = calculateSlaAssignment('TIMING_CUTOFF_DELAY', 0, anchorMs);
+      exceptions.push({
+        id: `EXC-REF-BANKWAIT-${orderId}`,
+        order_id: orderId,
+        utr_numbers: leg2.utrs,
+        gateway: firstRef.gateway,
+        payment_rail: firstRef.payment_rail,
+        card_network: firstRef.card_network,
+        exception_type: 'TIMING_CUTOFF_DELAY',
+        exposure_side: 'TIMING_ONLY',
+        applied_mdr_bps: 0,
+        merchant_record: null,
+        gateway_records: refundList,
+        bank_records: [],
+        expected_mdr_paise: 0,
+        expected_gst_paise: 0,
+        expected_net_paise: totalRefNet,
+        actual_mdr_paise: 0,
+        actual_gst_paise: 0,
+        actual_net_settled_paise: totalRefNet,
+        bank_credited_paise: 0,
+        fee_variance_paise: 0,
+        bank_variance_paise: 0,
+        financial_variance_paise: 0,
+        exposure_paise: 0,
+        pending_timing_paise: Math.abs(totalRefNet),
+        deterministic_reason: `Prior-period standalone REFUND UTR ${leg2.failingUtr} (${formatINR(totalRefAmt)}) is inside ${bankGraceDays}-business-day bank grace window.`,
+        sla_severity: sla.severity,
+        sla_hours: sla.slaHours,
+        sla_deadline_at: sla.deadlineIso,
+        detected_at: new Date(anchorMs).toISOString(),
+        workflow_status: 'Open',
+      });
+      continue;
+    }
+
+    if (leg2.state === 'MISMATCH' && leg2.failingInfo) {
+      refundList.forEach((r) =>
+        gatewayClearingUpdates.push({ settlementId: r.settlement_id, clearingStatus: 'EXCEPTION_HOLD' }),
+      );
+      const mismatchUtr = leg2.failingUtr;
+      const isPrimary = !bankMismatchPrimaryRecorded.has(mismatchUtr);
+      bankMismatchPrimaryRecorded.add(mismatchUtr);
+      const bankVar = leg2.failingInfo.variancePaise;
+      const sla = calculateSlaAssignment('BANK_AMOUNT_MISMATCH', Math.abs(bankVar), anchorMs);
+      exceptions.push({
+        id: `EXC-REF-BANKAMT-${orderId}`,
+        order_id: orderId,
+        utr_numbers: leg2.utrs,
+        gateway: firstRef.gateway,
+        payment_rail: firstRef.payment_rail,
+        card_network: firstRef.card_network,
+        exception_type: 'BANK_AMOUNT_MISMATCH',
+        exposure_side: classifyExposureSide('BANK_AMOUNT_MISMATCH', bankVar),
+        applied_mdr_bps: 0,
+        merchant_record: null,
+        gateway_records: refundList,
+        bank_records: leg2.failingInfo.bankRecords,
+        expected_mdr_paise: 0,
+        expected_gst_paise: 0,
+        expected_net_paise: totalRefNet,
+        actual_mdr_paise: 0,
+        actual_gst_paise: 0,
+        actual_net_settled_paise: totalRefNet,
+        bank_credited_paise: leg2.failingInfo.bankCreditPaise,
+        fee_variance_paise: 0,
+        bank_variance_paise: isPrimary ? bankVar : 0,
+        financial_variance_paise: isPrimary ? bankVar : 0,
+        exposure_paise: isPrimary ? Math.abs(bankVar) : 0,
+        pending_timing_paise: 0,
+        deterministic_reason: `Prior-period standalone REFUND UTR ${mismatchUtr} expected ${formatSignedINR(leg2.failingInfo.expectedUtrPaise)}, but bank posted ${formatSignedINR(leg2.failingInfo.bankCreditPaise)} (variance ${formatSignedINR(bankVar)}).`,
+        sla_severity: sla.severity,
+        sla_hours: sla.slaHours,
+        sla_deadline_at: sla.deadlineIso,
+        detected_at: new Date(anchorMs).toISOString(),
+        workflow_status: 'Open',
+      });
+      continue;
+    }
+
+    // Verified standalone prior-period refund! Book into matched_ledger & lock gateway row!
+    for (const r of refundList) {
+      const rUtr = r.utr_number.trim();
+      const rInfo = utrBankStatus.get(rUtr);
+      const rBank = rInfo?.bankRecords[0];
+      const refAmt = r.refund_amount_paise > 0 ? r.refund_amount_paise : Math.abs(r.net_settled_paise);
+      gatewayClearingUpdates.push({
+        settlementId: r.settlement_id,
+        clearingStatus: 'THREE_WAY_MATCHED',
+      });
+      matched.push({
+        order_id: orderId,
+        merchant_txn_id: `REFUND-${orderId}`,
+        settlement_id: r.settlement_id,
+        utr_number: rUtr,
+        refund_settlement_id: r.settlement_id,
+        refund_utr_number: rUtr,
+        gateway: r.gateway,
+        payment_rail: r.payment_rail,
+        card_network: r.card_network,
+        applied_mdr_bps: 0,
+        gross_amount_paise: 0,
+        refund_amount_paise: refAmt,
+        convenience_fee_paise: 0,
+        expected_mdr_paise: 0,
+        expected_gst_paise: 0,
+        actual_mdr_paise: r.mdr_fee_paise,
+        actual_gst_paise: r.gst_on_mdr_paise,
+        expected_net_paise: r.net_settled_paise,
+        actual_net_settled_paise: r.net_settled_paise,
+        variance_paise: 0,
+        bank_txn_id: rBank?.bank_txn_id ?? 'BATCH-VERIFIED',
+        bank_account: rBank?.bank_account ?? '',
+        bank_value_date: rBank?.value_date ?? r.settlement_date,
+        bank_utr_credit_paise: rInfo?.bankCreditPaise ?? 0,
+        three_way_verified: true,
+        txn_timestamp: r.settlement_date,
+        settlement_date: r.settlement_date,
+      });
+    }
+  }
+
   // Step E: Unmatched Bank Credits (Bank UTR not present in any Gateway settlement report)
   for (const [utr, bList] of bankByUtr.entries()) {
     if (gwRowsByUtr.has(utr)) continue;
@@ -1581,9 +2289,10 @@ export function runThreeWayReconciliation(
   const leg2BankVariancePaise = totalBankCreditedPaise - totalGatewayNetSettledPaise;
 
   const threeWayVerifiedCount = matched.filter((m) => m.three_way_verified).length;
+  const matchedOrderIds = new Set(matched.map((m) => m.order_id));
   const denomOrders = capturedMerchantRows.length;
-  const autoMatchRatePct = denomOrders > 0 ? (matched.length / denomOrders) * 100 : 0;
-  const threeWayRatePct = denomOrders > 0 ? (threeWayVerifiedCount / denomOrders) * 100 : 0;
+  const autoMatchRatePct = denomOrders > 0 ? Math.min(100, (matchedOrderIds.size / denomOrders) * 100) : 0;
+  const threeWayRatePct = denomOrders > 0 ? Math.min(100, (threeWayVerifiedCount / denomOrders) * 100) : 0;
 
   const byRail: RailSummary[] = ALL_RAILS.map((rail) => {
     const rOrders = capturedMerchantRows.filter((m) => m.payment_rail === rail);
@@ -1592,7 +2301,7 @@ export function runThreeWayReconciliation(
       rail,
       orderCount: rOrders.length,
       matchedCount: rMatched.length,
-      matchedPct: rOrders.length > 0 ? (rMatched.length / rOrders.length) * 100 : 0,
+      matchedPct: rOrders.length > 0 ? Math.min(100, (rMatched.length / rOrders.length) * 100) : 0,
       grossVolumePaise: rOrders.reduce((s, m) => s + m.gross_amount_paise, 0),
       feeVariancePaise: 0,
       openExceptions: 0,
@@ -1650,6 +2359,7 @@ export function runThreeWayReconciliation(
     matched,
     exceptions,
     adjustments,
+    chargebackSignals,
     orderClearingUpdates,
     gatewayClearingUpdates,
     cutoffIso,

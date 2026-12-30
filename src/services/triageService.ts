@@ -1,6 +1,7 @@
 import type { ExceptionItem, GeminiTriageResult } from '../types/recon.ts';
 import { auth } from '../lib/firebase.ts';
 import { formatINR, formatSignedINR } from '../utils/formatters.ts';
+export { buildDeterministicLocalTriage } from './aiPrivacy.ts';
 
 function buildExceptionDiffPayload(exception: ExceptionItem) {
   return {
@@ -69,6 +70,26 @@ export async function requestAiTriage(exception: ExceptionItem): Promise<GeminiT
     }),
   });
 
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `AI Triage request failed (HTTP ${res.status})`);
+  }
+  return data.triage as GeminiTriageResult;
+}
+
+export async function requestAiTriageByTarget(
+  target: string,
+  batchId?: number | null,
+): Promise<GeminiTriageResult> {
+  const headers = await getRequiredAuthHeader();
+  const res = await fetch('/api/triage', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      target,
+      batchId: batchId ?? undefined,
+    }),
+  });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || `AI Triage request failed (HTTP ${res.status})`);

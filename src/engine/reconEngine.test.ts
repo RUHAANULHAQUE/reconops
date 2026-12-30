@@ -35,11 +35,19 @@ import { evaluateUserAccessPolicy } from '../middleware/auth.ts';
 import {
   chunkArray,
   computeAuditHash,
+  computeAuditHashV2,
   evaluateStatusTransitionPolicy,
   verifyAuditHashChain,
 } from '../db/repository.ts';
+import {
+  buildDeterministicLocalTriage,
+  detokenizeTriageResult,
+  scrubAndTokenizePayload,
+  scrubFreeTextPii,
+} from '../services/aiPrivacy.ts';
 import type {
   BankStatementRecord,
+  ChargebackCaseItem,
   GatewaySettlementRecord,
   MdrRuleTier,
   MerchantOrderRecord,
@@ -609,4 +617,544 @@ test('Audit #22: CLI boolean-flag parser never swallows positional arguments', (
   const p2 = parseCommandLine('sla --watch --page 2');
   assert.equal(p2.flags.watch, true);
   assert.equal(p2.flags.page, '2');
+});
+
+test('26-Item Audit #9: Strict cardNetwork precedence prevents gateway standard rule from hijacking corporate cards', () => {
+  const rules: MdrRuleTier[] = [
+    ...DEFAULT_MDR_RULES,
+    {
+      id: 201,
+      gateway: 'razorpay',
+      rail: 'Credit Card',
+      cardNetwork: 'standard',
+      minAmountPaise: 0,
+      maxAmountPaise: null,
+      mdrBps: 175,
+      flatFeePaise: 0,
+      feeMode: 'bps',
+      feeBearer: 'MERCHANT',
+      effectiveFrom: '2024-01-01',
+      effectiveTo: null,
+      isActive: true,
+    },
+  ];
+  // Corporate credit card on razorpay MUST match 'all'/Credit Card/corporate (250 bps), NOT razorpay/Credit Card/standard (175 bps)!
+  const corp = calculateExpectedFeesPaise(
+    1000000,
+    'Credit Card',
+    'corporate',
+    '2026-12-28',
+    rules,
+    1800,
+    'razorpay',
+  );
+  assert.equal(corp.mdrBps, 250, 'Specific cardNetwork tier must outrank gateway-level standard fallback');
+});
+
+test('26-Item Audit #10: Signed Leg-2 UTR verifies zero-net, net-negative bank debits, and adjustment-only UTRs', () => {
+  const m1: MerchantOrderRecord = {
+    order_id: 'ORD-ZERO-1',
+    merchant_txn_id: 'MTX-Z1',
+    gateway: 'razorpay',
+    payment_rail: 'UPI',
+    card_network: 'standard',
+    gross_amount_paise: 100000,
+    refund_amount_paise: 0,
+    expected_net_paise: 100000,
+    txn_timestamp: '2026-12-25T10:00:00+05:30',
+    order_status: 'CAPTURED',
+  };
+  // Net-zero UTR: ₹1,000 sale offset by ₹1,000 reserve hold -> net UTR = 0 (no bank credit expected!)
+  const gSale: GatewaySettlementRecord = {
+    settlement_id: 'STL-Z-SALE',
+    order_id: 'ORD-ZERO-1',
+    utr_number: 'UTR-ZERO-NET-01',
+    gateway: 'razorpay',
+    payment_rail: 'UPI',
+    card_network: 'standard',
+    entry_type: 'SALE',
+    gross_amount_paise: 100000,
+    refund_amount_paise: 0,
+    mdr_fee_paise: 0,
+    gst_on_mdr_paise: 0,
+    tds_paise: 0,
+    reserve_paise: 0,
+    adjustment_paise: 0,
+    net_settled_paise: 100000,
+    settlement_date: '2026-12-25',
+    gateway_status: 'SETTLED',
+  };
+  const gReserve: GatewaySettlementRecord = {
+    ...gSale,
+    settlement_id: 'STL-Z-RES',
+    order_id: 'BATCH_ROLLING_RESERVE_HOLD:UTR-ZERO-NET-01',
+    entry_type: 'ROLLING_RESERVE_HOLD',
+    gross_amount_paise: 0,
+    reserve_paise: 100000,
+    net_settled_paise: -100000,
+  };
+  // Adjustment-only UTR with bank mismatch
+  const gAdjOnly: GatewaySettlementRecord = {
+    ...gSale,
+    settlement_id: 'STL-ADJ-ONLY',
+    order_id: 'BATCH_RESERVE_REL:01',
+    utr_number: 'UTR-ADJ-ONLY-01',
+    entry_type: 'ROLLING_RESERVE_RELEASE',
+    gross_amount_paise: 0,
+    reserve_paise: -50000,
+    net_settled_paise: 50000,
+  };
+  const bankAdjShort: BankStatementRecord = {
+    bank_txn_id: 'BNK-ADJ-SHORT',
+    value_date: '2026-12-26',
+    utr_number: 'UTR-ADJ-ONLY-01',
+    credit_paise: 40000, // ₹100 short!
+    debit_paise: 0,
+    narration: 'RESERVE RELEASE',
+    bank_account: 'HDFC-CA-01',
+  };
+
+  const res = runThreeWayReconciliation(
+    [m1],
+    [gSale, gReserve, gAdjOnly],
+    [bankAdjShort],
+    DEFAULT_MDR_RULES,
+    DEFAULT_POLICY_SETTINGS,
+    '2026-12-30T09:00:00+05:30',
+  );
+  assert.equal(res.matched.length, 1, 'Net-zero UTR must clear cleanly without false BANK_CREDIT_MISSING');
+  assert.ok(
+    res.exceptions.some(
+      (e) => e.utr_numbers.includes('UTR-ADJ-ONLY-01') && e.exception_type === 'BANK_AMOUNT_MISMATCH',
+    ),
+    'Adjustment-only UTR short-credit must raise BANK_AMOUNT_MISMATCH',
+  );
+});
+
+test('26-Item Audit #11: Separate refund UTR Leg-2 verification & standalone prior-period refunds', () => {
+  // Standalone prior-period refund (original sale settled last month, not in current incremental pool)
+  const priorRefund: GatewaySettlementRecord = {
+    settlement_id: 'STL-PRIOR-REF-1',
+    order_id: 'ORD-LAST-MONTH-99',
+    utr_number: 'HDFCR52026122999111',
+    gateway: 'razorpay',
+    payment_rail: 'UPI',
+    card_network: 'standard',
+    entry_type: 'REFUND',
+    gross_amount_paise: 0,
+    refund_amount_paise: 75000,
+    mdr_fee_paise: 0,
+    gst_on_mdr_paise: 0,
+    tds_paise: 0,
+    reserve_paise: 0,
+    adjustment_paise: 0,
+    net_settled_paise: -75000,
+    settlement_date: '2026-12-26',
+    gateway_status: 'REFUNDED',
+  };
+  const bankDebit: BankStatementRecord = {
+    bank_txn_id: 'BNK-PRIOR-REF',
+    value_date: '2026-12-27',
+    utr_number: 'HDFCR52026122999111',
+    credit_paise: 0,
+    debit_paise: 75000,
+    narration: 'PRIOR PERIOD REFUND DEBIT',
+    bank_account: 'HDFC-CA-01',
+  };
+
+  const res = runThreeWayReconciliation(
+    [],
+    [priorRefund],
+    [bankDebit],
+    DEFAULT_MDR_RULES,
+    DEFAULT_POLICY_SETTINGS,
+    '2026-12-30T09:00:00+05:30',
+  );
+  assert.equal(res.exceptions.length, 0, 'Prior-period standalone refund with confirmed bank debit must NOT trigger ORPHAN_IN_GATEWAY');
+  assert.equal(res.matched.length, 1);
+  assert.equal(res.matched[0].three_way_verified, true);
+  assert.equal(res.matched[0].refund_amount_paise, 75000);
+});
+
+test('26-Item Audit #12 & #13: Customer convenience fee, partial capture pending, multi-capture match & over-capture DUPLICATE_DEBIT', () => {
+  const customRules: MdrRuleTier[] = [
+    ...DEFAULT_MDR_RULES,
+    {
+      id: 301,
+      gateway: 'payu',
+      rail: 'Credit Card',
+      cardNetwork: 'visa_mc_domestic',
+      minAmountPaise: 0,
+      maxAmountPaise: null,
+      mdrBps: 200,
+      flatFeePaise: 0,
+      feeMode: 'bps',
+      feeBearer: 'CUSTOMER',
+      effectiveFrom: '2024-01-01',
+      effectiveTo: null,
+      isActive: true,
+    },
+  ];
+  // 1) Customer-borne convenience fee: Order ₹1000 + ₹23.60 convenience fee -> Gateway gross ₹1023.60, MDR ₹20 + GST ₹3.60 -> Net ₹1000
+  const mSurcharge: MerchantOrderRecord = {
+    order_id: 'ORD-SUR-1',
+    merchant_txn_id: 'MTX-S1',
+    gateway: 'payu',
+    payment_rail: 'Credit Card',
+    card_network: 'visa_mc_domestic',
+    gross_amount_paise: 100000,
+    convenience_fee_paise: 2360,
+    refund_amount_paise: 0,
+    expected_net_paise: 100000,
+    txn_timestamp: '2026-12-26T10:00:00+05:30',
+    order_status: 'CAPTURED',
+  };
+  const gSurcharge: GatewaySettlementRecord = {
+    settlement_id: 'STL-SUR-1',
+    order_id: 'ORD-SUR-1',
+    utr_number: 'HDFCR520261227SUR01',
+    gateway: 'payu',
+    payment_rail: 'Credit Card',
+    card_network: 'visa_mc_domestic',
+    entry_type: 'SALE',
+    gross_amount_paise: 102360,
+    refund_amount_paise: 0,
+    mdr_fee_paise: 2000,
+    gst_on_mdr_paise: 360,
+    tds_paise: 0,
+    reserve_paise: 0,
+    adjustment_paise: 0,
+    net_settled_paise: 100000,
+    settlement_date: '2026-12-26',
+    gateway_status: 'SETTLED',
+  };
+
+  // 2) Multi-capture split shipment: ₹600 + ₹400 = ₹1,000 -> matches cleanly!
+  const mMulti: MerchantOrderRecord = {
+    order_id: 'ORD-MULTI-1',
+    merchant_txn_id: 'MTX-M1',
+    gateway: 'razorpay',
+    payment_rail: 'UPI',
+    card_network: 'standard',
+    gross_amount_paise: 100000,
+    refund_amount_paise: 0,
+    expected_net_paise: 100000,
+    txn_timestamp: '2026-12-26T10:00:00+05:30',
+    order_status: 'CAPTURED',
+  };
+  const gMulti1: GatewaySettlementRecord = {
+    ...gSurcharge,
+    settlement_id: 'STL-MULTI-1',
+    order_id: 'ORD-MULTI-1',
+    utr_number: 'HDFCR520261227MUL01',
+    gateway: 'razorpay',
+    payment_rail: 'UPI',
+    card_network: 'standard',
+    gross_amount_paise: 60000,
+    mdr_fee_paise: 0,
+    gst_on_mdr_paise: 0,
+    net_settled_paise: 60000,
+  };
+  const gMulti2: GatewaySettlementRecord = {
+    ...gMulti1,
+    settlement_id: 'STL-MULTI-2',
+    gross_amount_paise: 40000,
+    net_settled_paise: 40000,
+  };
+
+  // 3) Partial capture pending: ₹400 settled out of ₹1,000 -> PARTIAL_CAPTURE_PENDING
+  const mPartial: MerchantOrderRecord = {
+    ...mMulti,
+    order_id: 'ORD-PART-1',
+    merchant_txn_id: 'MTX-P1',
+  };
+  const gPartial: GatewaySettlementRecord = {
+    ...gMulti1,
+    settlement_id: 'STL-PART-1',
+    order_id: 'ORD-PART-1',
+    utr_number: 'HDFCR520261227PRT01',
+    gross_amount_paise: 40000,
+    net_settled_paise: 40000,
+  };
+
+  // 4) Over-capture: 2x ₹1,000 = ₹2,000 -> DUPLICATE_DEBIT!
+  const mOver: MerchantOrderRecord = {
+    ...mMulti,
+    order_id: 'ORD-OVER-1',
+    merchant_txn_id: 'MTX-O1',
+  };
+  const gOver1: GatewaySettlementRecord = {
+    ...gMulti1,
+    settlement_id: 'STL-OVER-1',
+    order_id: 'ORD-OVER-1',
+    utr_number: 'HDFCR520261227OVR01',
+    gross_amount_paise: 100000,
+    net_settled_paise: 100000,
+  };
+  const gOver2: GatewaySettlementRecord = {
+    ...gOver1,
+    settlement_id: 'STL-OVER-2',
+  };
+
+  const banks: BankStatementRecord[] = [
+    { bank_txn_id: 'B1', value_date: '2026-12-27', utr_number: 'HDFCR520261227SUR01', credit_paise: 100000, debit_paise: 0, narration: 'PAYU', bank_account: 'HDFC' },
+    { bank_txn_id: 'B2', value_date: '2026-12-27', utr_number: 'HDFCR520261227MUL01', credit_paise: 100000, debit_paise: 0, narration: 'RZP', bank_account: 'HDFC' },
+    { bank_txn_id: 'B3', value_date: '2026-12-27', utr_number: 'HDFCR520261227PRT01', credit_paise: 40000, debit_paise: 0, narration: 'RZP', bank_account: 'HDFC' },
+    { bank_txn_id: 'B4', value_date: '2026-12-27', utr_number: 'HDFCR520261227OVR01', credit_paise: 200000, debit_paise: 0, narration: 'RZP', bank_account: 'HDFC' },
+  ];
+
+  const res = runThreeWayReconciliation(
+    [mSurcharge, mMulti, mPartial, mOver],
+    [gSurcharge, gMulti1, gMulti2, gPartial, gOver1, gOver2],
+    banks,
+    customRules,
+    DEFAULT_POLICY_SETTINGS,
+    '2026-12-30T09:00:00+05:30',
+  );
+
+  assert.ok(res.matched.some((m) => m.order_id === 'ORD-SUR-1'), 'Customer surcharge order must match cleanly');
+  assert.ok(res.matched.some((m) => m.order_id === 'ORD-MULTI-1'), 'Split multi-capture matching gross must clear cleanly');
+  assert.ok(
+    res.exceptions.some((e) => e.order_id === 'ORD-PART-1' && e.exception_type === 'PARTIAL_CAPTURE_PENDING'),
+    'Under-captured multi-capture must classify as PARTIAL_CAPTURE_PENDING',
+  );
+  assert.ok(
+    res.exceptions.some((e) => e.order_id === 'ORD-OVER-1' && e.exception_type === 'DUPLICATE_DEBIT'),
+    'Over-captured double settlement must classify as DUPLICATE_DEBIT',
+  );
+});
+
+test('26-Item Audit #14 & #16-#19: Per-gateway GSTR-2B vouchers, CLEARING vs DIRECT mode, intra-state GST reversal split, multi-bank & chargeback loss routing', () => {
+  const wonPastGrace: ChargebackCaseItem[] = [
+    {
+      id: 1,
+      case_code: 'CB-WON-1',
+      order_id: 'ORD-CB-WON-1',
+      settlement_id: 'STL-CB-1',
+      utr_number: 'HDFCR52026121500001',
+      gateway: 'razorpay',
+      arn: 'ARN1234567890',
+      dispute_id: 'DSP-1',
+      reason_code: '10.4',
+      amount_paise: 250000,
+      representment_deadline: '2026-12-22',
+      evidence_ref: 'POD-1',
+      case_status: 'WON',
+      assigned_to: null,
+      notes: 'Won representment',
+      updated_at: '2026-12-20T10:00:00+05:30',
+      reversal_utr: null,
+    },
+  ];
+  const cbCheck = runThreeWayReconciliation(
+    [],
+    [],
+    [],
+    DEFAULT_MDR_RULES,
+    DEFAULT_POLICY_SETTINGS,
+    '2026-12-30T09:00:00+05:30',
+    new Date('2026-12-30T09:00:00+05:30').getTime(),
+    wonPastGrace,
+  );
+  assert.ok(
+    cbCheck.exceptions.some(
+      (e) => e.order_id === 'ORD-CB-WON-1' && e.exception_type === 'UNCOLLECTED_CHARGEBACK_WIN',
+    ),
+    'WON chargeback without reversal credit past grace window must raise UNCOLLECTED_CHARGEBACK_WIN',
+  );
+
+  // Per-gateway ERP vouchers + CLEARING_RECEIVABLE default + multi-bank routing + intra-state BillDesk positive GST reversal 50/50 CGST/SGST split
+  const matched = [
+    {
+      order_id: 'ORD-ERP-RZP',
+      merchant_txn_id: 'MTX-ERP-RZP',
+      settlement_id: 'STL-ERP-RZP',
+      gateway: 'razorpay' as const,
+      payment_rail: 'Credit Card' as const,
+      card_network: 'visa_mc_domestic' as const,
+      applied_mdr_bps: 180,
+      gross_amount_paise: 100000,
+      refund_amount_paise: 0,
+      expected_mdr_paise: 1800,
+      actual_mdr_paise: 1800,
+      expected_gst_paise: 324,
+      actual_gst_paise: 324,
+      expected_net_paise: 97876,
+      actual_net_settled_paise: 97876,
+      variance_paise: 0,
+      txn_timestamp: '2026-12-28T10:00:00+05:30',
+      utr_number: 'HDFCR520261229ERP01',
+      bank_txn_id: 'BNK-ERP-1',
+      bank_value_date: '2026-12-29',
+      bank_account: 'HDFC-CA-01',
+      bank_utr_credit_paise: 97876,
+      three_way_verified: true,
+      settlement_date: '2026-12-28',
+    },
+    {
+      order_id: 'ORD-ERP-BD',
+      merchant_txn_id: 'MTX-ERP-BD',
+      settlement_id: 'STL-ERP-BD',
+      gateway: 'billdesk' as const,
+      payment_rail: 'Credit Card' as const,
+      card_network: 'visa_mc_domestic' as const,
+      applied_mdr_bps: 180,
+      gross_amount_paise: 50000,
+      refund_amount_paise: 100000, // net refund -> negative MDR/GST reversal!
+      expected_mdr_paise: -1000,
+      actual_mdr_paise: -1000,
+      expected_gst_paise: -180,
+      actual_gst_paise: -180,
+      expected_net_paise: -48820,
+      actual_net_settled_paise: -48820,
+      variance_paise: 0,
+      txn_timestamp: '2026-12-28T10:00:00+05:30',
+      utr_number: 'ICICR520261229ERP02',
+      bank_txn_id: 'BNK-ERP-2',
+      bank_value_date: '2026-12-29',
+      bank_account: 'ICICI-CA-02',
+      bank_utr_credit_paise: -48820,
+      three_way_verified: true,
+      settlement_date: '2026-12-28',
+    },
+  ];
+  const cfg = {
+    ...DEFAULT_ERP_CONFIG,
+    bankLedgers: {
+      'HDFC-CA-01': 'HDFC Bank Nodal A/c 0001',
+      'ICICI-CA-02': 'ICICI Bank Current A/c 0002',
+    },
+  };
+
+  const { vouchers } = buildBalancedJournalLines('B-TEST', matched, [], cfg);
+  assert.equal(vouchers.length, 2, 'Must emit separate balanced voucher per gateway for GSTR-2B ITC');
+  for (const v of vouchers) {
+    assert.equal(v.isBalanced, true, `Voucher for ${v.gateway} must balance to the exact paise`);
+    assert.equal(v.totalDebitPaise, v.totalCreditPaise);
+    assert.ok(v.vendorGstin.length === 15, 'Voucher must carry Vendor GSTIN');
+  }
+  const rzpV = vouchers.find((v) => v.gateway === 'razorpay')!;
+  assert.ok(
+    rzpV.lines.some((l) => l.ledgerName === 'HDFC Bank Nodal A/c 0001' && l.debitPaise === 97876),
+    'Must route bank debit to mapped HDFC ledger',
+  );
+  assert.ok(
+    rzpV.lines.some((l) => l.ledgerName.includes('Razorpay') && l.creditPaise === 100000),
+    'CLEARING_RECEIVABLE default must credit Razorpay Clearing A/c',
+  );
+
+  // BillDesk is intra-state (27 -> 27): negative GST (-180 paise) must credit CGST 90p + SGST 90p (exact 50/50 split)
+  const bdV = vouchers.find((v) => v.gateway === 'billdesk')!;
+  assert.ok(bdV.lines.some((l) => l.ledgerName === cfg.cgstInputLedger && l.creditPaise === 90));
+  assert.ok(bdV.lines.some((l) => l.ledgerName === cfg.sgstInputLedger && l.creditPaise === 90));
+
+  // DIRECT_REVENUE mode credits directRevenueLedger instead of gateway clearing
+  const directV = buildBalancedJournalLines('B-TEST', [matched[0]], [], {
+    ...cfg,
+    postingMode: 'DIRECT_REVENUE',
+  }).vouchers;
+  assert.ok(directV[0].lines.some((l) => l.ledgerName === cfg.directRevenueLedger && l.creditPaise === 100000));
+});
+
+test('26-Item Audit #20, #22 & #23: Instant offboarding policy, canonical JSON v2 audit hash & AI PII scrubbing/tokenization', () => {
+  // Audit #20: Disabled or revoked user is IMMEDIATELY blocked even if existingRole === 'admin'
+  const disabled = evaluateUserAccessPolicy({
+    email: 'ex-cfo@acme-fintech.in',
+    existingRole: 'admin',
+    disabledAt: '2026-12-29T10:00:00Z',
+    allowedDomains: ['acme-fintech.in'],
+  });
+  assert.equal(disabled.allowed, false);
+
+  const revoked = evaluateUserAccessPolicy({
+    email: 'ex-analyst@external.com',
+    existingRole: 'analyst',
+    inviteRevokedAt: '2026-12-29T10:00:00Z',
+    allowedDomains: ['acme-fintech.in'],
+  });
+  assert.equal(revoked.allowed, false);
+
+  // Audit #22: Canonical JSON v2 audit hash detects tampering of IP/beforeJson/afterJson
+  const v2Base = {
+    prevHash: 'GENESIS',
+    batchId: 10,
+    actorUid: 'uid-1',
+    actorEmail: 'cfo@co.in',
+    actorRole: 'admin',
+    action: 'WRITEOFF_APPROVED',
+    target: 'ORD-99',
+    details: 'approved',
+    beforeJson: { status: 'Pending Approval' },
+    afterJson: { status: 'Written Off' },
+    ipAddress: '203.0.113.10',
+    userAgent: 'ReconOps-TTY/1.0',
+    createdAt: '2026-12-30T10:00:00.000Z',
+  };
+  const v2Hash = computeAuditHashV2(v2Base);
+  assert.equal(
+    verifyAuditHashChain([{ id: 1, ...v2Base, hashVersion: 2, entryHash: v2Hash }]).valid,
+    true,
+  );
+  assert.equal(
+    verifyAuditHashChain([
+      { id: 1, ...v2Base, ipAddress: '198.51.100.99', hashVersion: 2, entryHash: v2Hash },
+    ]).valid,
+    false,
+    'Tampering ipAddress MUST break v2 SHA-256 chain',
+  );
+
+  // Audit #23: PII scrubber strips VPAs, emails, Indian mobiles, PANs, bank accounts & round-trips tokenized IDs
+  const scrubbed = scrubFreeTextPii(
+    'Paid by rahul@okhdfcbank phone +91 9876543210 PAN ABCDE1234F acct 50200048192011 email ops@co.in',
+  );
+  assert.ok(!scrubbed.text.includes('rahul@okhdfcbank'));
+  assert.ok(!scrubbed.text.includes('9876543210'));
+  assert.ok(!scrubbed.text.includes('ABCDE1234F'));
+  assert.ok(!scrubbed.text.includes('50200048192011'));
+  assert.ok(!scrubbed.text.includes('ops@co.in'));
+  assert.ok(scrubbed.redactions >= 5);
+
+  const { sanitizedPayload, tokenMap } = scrubAndTokenizePayload({
+    orderId: 'ORD-2612-8801',
+    utrNumbers: ['HDFCR52026122810001'],
+    narration: 'UPI/customer@okicici/9876543210',
+  });
+  const payloadStr = JSON.stringify(sanitizedPayload);
+  assert.ok(!payloadStr.includes('ORD-2612-8801'), 'Raw Order ID must be tokenized before external LLM call');
+  assert.ok(!payloadStr.includes('HDFCR52026122810001'), 'Raw UTR must be tokenized');
+  assert.ok(!payloadStr.includes('customer@okicici'), 'UPI VPA must be scrubbed');
+
+  const ordTok = Array.from(tokenMap.tokenToReal.entries()).find(
+    ([, v]) => v === 'ORD-2612-8801',
+  )?.[0];
+  assert.ok(ordTok, 'Expected ORD-2612-8801 to be registered in tokenMap');
+  const detok = detokenizeTriageResult(
+    {
+      severity: 'P0 - Critical',
+      sla_hours: 4,
+      owner_team: 'Finance & Accounting',
+      root_cause_hypothesis: `Check ${ordTok}`,
+      recommended_steps: [`Escalate ${ordTok}`],
+      ops_ticket_title: `[P0] ${ordTok}`,
+      ops_ticket_body: `Order ${ordTok}`,
+      gateway_escalation_email: `Please check ${ordTok}`,
+      generated_at: new Date().toISOString(),
+      model: 'test',
+    },
+    tokenMap,
+  );
+  assert.equal(detok.ops_ticket_title, '[P0] ORD-2612-8801');
+
+  const demo = buildDemoThreeWayDataset();
+  const recon = runThreeWayReconciliation(
+    demo.merchantRows,
+    demo.gatewayRows,
+    demo.bankRows,
+    DEFAULT_MDR_RULES,
+    DEFAULT_POLICY_SETTINGS,
+    demo.cutoffIso,
+  );
+  const localTriage = buildDeterministicLocalTriage(recon.exceptions[0]);
+  assert.equal(localTriage.model, 'deterministic-local-v1');
+  assert.ok(localTriage.recommended_steps.length >= 2);
 });

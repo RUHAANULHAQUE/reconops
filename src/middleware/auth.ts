@@ -1,7 +1,7 @@
 import type { Request, Response, NextFunction } from 'express';
 import type { DecodedIdToken } from 'firebase-admin/auth';
-import { and, eq, isNull } from 'drizzle-orm';
-import { adminAuth } from '../lib/firebase-admin.ts';
+import { eq } from 'drizzle-orm';
+import { adminAuth, hasFirebaseServiceAccount } from '../lib/firebase-admin.ts';
 import { db } from '../db/index.ts';
 import { invitedUsers, users } from '../db/schema.ts';
 import { appendAuditLog } from '../db/repository.ts';
@@ -14,6 +14,7 @@ export interface DbUserRecord {
   email: string;
   displayName: string;
   role: UserRole;
+  disabledAt?: string | null;
 }
 
 export interface AuthRequest extends Request {
@@ -25,6 +26,8 @@ export interface AccessPolicyInput {
   email: string;
   existingRole?: UserRole | null;
   invitedRole?: UserRole | null;
+  disabledAt?: Date | string | null;
+  inviteRevokedAt?: Date | string | null;
   allowedDomains: string[];
   bootstrapAdminEmail?: string;
 }
@@ -34,10 +37,11 @@ export type AccessPolicyDecision =
   | { allowed: false; reason: string };
 
 /**
- * Pure, unit-testable Access Control evaluator (Audit Item #14):
- * - No hardcoded emails in source; BOOTSTRAP_ADMIN_EMAIL is env-only
- * - No uncontrolled first-user admin takeover
- * - Enforces Corporate Email Domain Allowlist + Admin Invite Allowlist
+ * Pure, unit-testable Access Control & Instant Offboarding evaluator (Audit #20):
+ * 1. Explicitly disabled/offboarded users are denied immediately (even if previously provisioned)
+ * 2. Revoked invitations are denied BEFORE checking `existingRole`
+ * 3. No hardcoded emails in source; BOOTSTRAP_ADMIN_EMAIL is env-only
+ * 4. Enforces Corporate Email Domain Allowlist + Admin Invite Allowlist
  */
 export function evaluateUserAccessPolicy(input: AccessPolicyInput): AccessPolicyDecision {
   const email = input.email.trim().toLowerCase();
@@ -45,12 +49,42 @@ export function evaluateUserAccessPolicy(input: AccessPolicyInput): AccessPolicy
     return { allowed: false, reason: 'Invalid or missing verified email address.' };
   }
 
-  if (input.existingRole) {
-    return { allowed: true, role: input.existingRole, source: 'existing' };
+  const bootstrap = (input.bootstrapAdminEmail ?? '').trim().toLowerCase();
+  const isBootstrap = Boolean(bootstrap && email === bootstrap);
+
+  // Audit #20: Check explicit disablement and invite revocation BEFORE existingRole!
+  if (input.disabledAt) {
+    return {
+      allowed: false,
+      reason: `Access revoked: Account ${email} has been disabled/offboarded by an administrator.`,
+    };
   }
 
-  const bootstrap = (input.bootstrapAdminEmail ?? '').trim().toLowerCase();
-  if (bootstrap && email === bootstrap) {
+  if (input.inviteRevokedAt && !isBootstrap) {
+    return {
+      allowed: false,
+      reason: `Access revoked: Invitation for ${email} was revoked by an administrator.`,
+    };
+  }
+
+  const domain = email.split('@')[1] ?? '';
+  const normalizedDomains = input.allowedDomains
+    .map((d) => d.trim().toLowerCase().replace(/^@/, ''))
+    .filter(Boolean);
+  const isAllowedDomain = normalizedDomains.length > 0 && normalizedDomains.includes(domain);
+
+  if (input.existingRole) {
+    // Ensure existing users still satisfy domain/invite/bootstrap policy unless open-domain admin-provisioned
+    if (isBootstrap || input.invitedRole || isAllowedDomain || normalizedDomains.length === 0) {
+      return { allowed: true, role: input.existingRole, source: 'existing' };
+    }
+    return {
+      allowed: false,
+      reason: `Access denied for ${email}. Account domain is no longer in ALLOWED_EMAIL_DOMAINS and no active invite exists.`,
+    };
+  }
+
+  if (isBootstrap) {
     return { allowed: true, role: 'admin', source: 'bootstrap_admin' };
   }
 
@@ -58,12 +92,7 @@ export function evaluateUserAccessPolicy(input: AccessPolicyInput): AccessPolicy
     return { allowed: true, role: input.invitedRole, source: 'invite_list' };
   }
 
-  const domain = email.split('@')[1] ?? '';
-  const normalizedDomains = input.allowedDomains
-    .map((d) => d.trim().toLowerCase().replace(/^@/, ''))
-    .filter(Boolean);
-
-  if (normalizedDomains.length > 0 && normalizedDomains.includes(domain)) {
+  if (isAllowedDomain) {
     return { allowed: true, role: 'analyst', source: 'domain_allowlist' };
   }
 
@@ -81,14 +110,13 @@ export function getAllowedEmailDomains(): string[] {
     .filter((d) => d.includes('.'));
 }
 
+/**
+ * Audit #22: Rely exclusively on Express's `req.ip` (governed by bounded `trust proxy` hop count)
+ * rather than blindly trusting spoofable `x-forwarded-for` headers.
+ */
 export function getRequestMeta(req?: Request): { ipAddress: string | null; userAgent: string | null } {
   if (!req) return { ipAddress: null, userAgent: null };
-  const forwarded = req.headers['x-forwarded-for'];
-  const ip = Array.isArray(forwarded)
-    ? forwarded[0]
-    : typeof forwarded === 'string'
-      ? forwarded.split(',')[0].trim()
-      : req.ip ?? null;
+  const ip = req.ip || req.socket?.remoteAddress || null;
   const ua = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'].slice(0, 240) : null;
   return { ipAddress: ip, userAgent: ua };
 }
@@ -111,18 +139,17 @@ export async function syncAuthenticatedUser(
 
   try {
     const existing = await db.select().from(users).where(eq(users.uid, decoded.uid)).limit(1);
-    const activeInvites = email
-      ? await db
-          .select()
-          .from(invitedUsers)
-          .where(and(eq(invitedUsers.email, email), isNull(invitedUsers.revokedAt)))
-          .limit(1)
+    const inviteRows = email
+      ? await db.select().from(invitedUsers).where(eq(invitedUsers.email, email)).limit(1)
       : [];
+    const inviteRow = inviteRows[0] ?? null;
 
     const decision = evaluateUserAccessPolicy({
       email,
       existingRole: existing.length > 0 ? (existing[0].role as UserRole) : null,
-      invitedRole: activeInvites.length > 0 ? (activeInvites[0].role as UserRole) : null,
+      disabledAt: existing[0]?.disabledAt ?? null,
+      invitedRole: inviteRow && !inviteRow.revokedAt ? (inviteRow.role as UserRole) : null,
+      inviteRevokedAt: inviteRow?.revokedAt ?? null,
       allowedDomains: getAllowedEmailDomains(),
       bootstrapAdminEmail: process.env['BOOTSTRAP_ADMIN_EMAIL'],
     });
@@ -151,6 +178,7 @@ export async function syncAuthenticatedUser(
         email: updated.email,
         displayName: updated.displayName,
         role: updated.role as UserRole,
+        disabledAt: updated.disabledAt ? updated.disabledAt.toISOString() : null,
       };
     }
 
@@ -168,7 +196,6 @@ export async function syncAuthenticatedUser(
       })
       .returning();
 
-    // Audit Item #18: Explicitly audit every user provisioning event
     await appendAuditLog({
       actor: { uid: inserted.uid, email: inserted.email, role: inserted.role as UserRole },
       action: 'USER_PROVISIONED',
@@ -185,6 +212,7 @@ export async function syncAuthenticatedUser(
       email: inserted.email,
       displayName: inserted.displayName,
       role: inserted.role as UserRole,
+      disabledAt: inserted.disabledAt ? inserted.disabledAt.toISOString() : null,
     };
   } catch (error) {
     if (error instanceof AccessDeniedError) throw error;
@@ -211,7 +239,27 @@ export const requireAuth = async (
   }
 
   try {
-    const decoded = await adminAuth.verifyIdToken(token);
+    // Audit #20: Cryptographically verify ID token (RS256 signature, iss, aud, exp).
+    // Only invoke Firebase Identity Toolkit `checkRevoked=true` when a Firebase service account
+    // is configured; otherwise Cloud Run ADC fails with 403 SERVICE_DISABLED on the host project.
+    // Instant offboarding is ALWAYS enforced on every request via PostgreSQL `users.disabled_at`
+    // and `invited_users.revoked_at` inside `syncAuthenticatedUser` below.
+    let decoded: DecodedIdToken;
+    if (hasFirebaseServiceAccount) {
+      try {
+        decoded = await adminAuth.verifyIdToken(token, true);
+      } catch (err) {
+        const errCode = (err as { code?: string })?.code ?? '';
+        if (errCode === 'auth/internal-error') {
+          console.warn('[Auth] Identity Toolkit checkRevoked unavailable; falling back to local JWKS + DB revocation check.');
+          decoded = await adminAuth.verifyIdToken(token, false);
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      decoded = await adminAuth.verifyIdToken(token, false);
+    }
     req.user = decoded;
     req.dbUser = await syncAuthenticatedUser(decoded, req);
     next();
@@ -221,6 +269,11 @@ export const requireAuth = async (
       return;
     }
     console.error('Auth verification or user sync failed:', error);
+    const code = (error as { code?: string })?.code ?? '';
+    if (code === 'auth/id-token-revoked') {
+      res.status(401).json({ error: 'Unauthorized: Session was revoked by an administrator. Please re-authenticate.' });
+      return;
+    }
     const msg =
       error instanceof Error && error.message.includes('Database query failed')
         ? error.message

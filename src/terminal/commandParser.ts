@@ -21,6 +21,10 @@ export const BOOLEAN_FLAGS = new Set([
   'raw',
   'full',
   'verify',
+  'dry-run',
+  'repost',
+  'reset-duplicates',
+  'reset-pool',
 ]);
 
 /**

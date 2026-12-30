@@ -753,6 +753,12 @@ export function buildDemoThreeWayDataset(): DemoThreeWayDataset {
   };
 }
 
+function csvCell(val: unknown): string {
+  const s = String(val ?? '');
+  if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+  return s;
+}
+
 export function generateGatewayNativeCsv(gateway: GatewayProvider): string {
   const demo = buildDemoThreeWayDataset();
   const rows = demo.gatewayRows.filter((r) => r.gateway === gateway);
@@ -764,8 +770,8 @@ export function generateGatewayNativeCsv(gateway: GatewayProvider): string {
       header,
       ...rows.map((r) =>
         [
+          r.payout_batch_id ?? `setl_${r.utr_number || r.settlement_id}`,
           r.settlement_id,
-          `pay_${r.settlement_id}`,
           r.order_id,
           r.utr_number,
           r.payment_rail,
@@ -780,19 +786,22 @@ export function generateGatewayNativeCsv(gateway: GatewayProvider): string {
           r.settlement_date,
           r.gateway_status,
           r.notes ?? '',
-        ].join(','),
+        ]
+          .map(csvCell)
+          .join(','),
       ),
     ].join('\n');
   }
 
   if (gateway === 'cashfree') {
     const header =
-      'CF_SETTLEMENT_ID,ORDER_ID,UTR_NO,PAYMENT_MODE,CARD_TYPE,EVENT_TYPE,ORDER_AMOUNT,REFUND_AMT,SERVICE_CHARGE,SERVICE_TAX,SETTLEMENT_AMT,SETTLEMENT_DATE,STATUS';
+      'CF_PAYMENT_ID,CF_SETTLEMENT_ID,ORDER_ID,UTR_NO,PAYMENT_MODE,CARD_TYPE,EVENT_TYPE,ORDER_AMOUNT,REFUND_AMT,SERVICE_CHARGE,SERVICE_TAX,SETTLEMENT_AMT,SETTLEMENT_DATE,STATUS';
     return [
       header,
       ...rows.map((r) =>
         [
           r.settlement_id,
+          r.payout_batch_id ?? `CFSETL_${r.utr_number || r.settlement_id}`,
           r.order_id,
           r.utr_number,
           r.payment_rail,
@@ -805,19 +814,22 @@ export function generateGatewayNativeCsv(gateway: GatewayProvider): string {
           (r.net_settled_paise / 100).toFixed(2),
           r.settlement_date,
           r.gateway_status,
-        ].join(','),
+        ]
+          .map(csvCell)
+          .join(','),
       ),
     ].join('\n');
   }
 
   if (gateway === 'payu') {
     const header =
-      'payu_settlement_id,txnid,bank_ref_num,mode,network,action_type,amount,refund_amt,merchant_service_fee,gst_amt,net_amount_debit_credit,settlement_date,status';
+      'mihpayid,payu_settlement_id,txnid,bank_ref_num,mode,network,action_type,amount,refund_amt,merchant_service_fee,gst_amt,net_amount_debit_credit,settlement_date,status';
     return [
       header,
       ...rows.map((r) =>
         [
           r.settlement_id,
+          r.payout_batch_id ?? `PAYUSETL_${r.utr_number || r.settlement_id}`,
           r.order_id,
           r.utr_number,
           r.payment_rail,
@@ -830,19 +842,22 @@ export function generateGatewayNativeCsv(gateway: GatewayProvider): string {
           (r.net_settled_paise / 100).toFixed(2),
           r.settlement_date,
           r.gateway_status,
-        ].join(','),
+        ]
+          .map(csvCell)
+          .join(','),
       ),
     ].join('\n');
   }
 
   if (gateway === 'billdesk') {
     const header =
-      'BD_BATCH_ID,CUSTOMER_REF_NO,UTR_NUMBER,INSTRUMENT,NETWORK,TXN_TYPE,GROSS_AMT,REFUND_AMT,TDR_AMT,GST_AMT,NET_PAYOUT,PAYOUT_DATE,STATUS';
+      'BD_TXN_ID,BD_BATCH_ID,CUSTOMER_REF_NO,UTR_NUMBER,INSTRUMENT,NETWORK,TXN_TYPE,GROSS_AMT,REFUND_AMT,TDR_AMT,GST_AMT,NET_PAYOUT,PAYOUT_DATE,STATUS';
     return [
       header,
       ...rows.map((r) =>
         [
           r.settlement_id,
+          r.payout_batch_id ?? `BDBATCH_${r.utr_number || r.settlement_id}`,
           r.order_id,
           r.utr_number,
           r.payment_rail,
@@ -855,7 +870,9 @@ export function generateGatewayNativeCsv(gateway: GatewayProvider): string {
           (r.net_settled_paise / 100).toFixed(2),
           r.settlement_date,
           r.gateway_status,
-        ].join(','),
+        ]
+          .map(csvCell)
+          .join(','),
       ),
     ].join('\n');
   }
@@ -880,14 +897,16 @@ export function generateGatewayNativeCsv(gateway: GatewayProvider): string {
         (r.net_settled_paise / 100).toFixed(2),
         r.settlement_date,
         r.gateway_status,
-      ].join(','),
+      ]
+        .map(csvCell)
+        .join(','),
     ),
   ].join('\n');
 }
 
 /**
  * Generates a realistic HDFC Bank Corporate CSV export WITH 7 preamble summary lines,
- * DD/MM/YYYY dates, and UTRs embedded inside Narration (Audit Item #21).
+ * DD/MM/YYYY dates, and UTRs embedded inside Narration.
  */
 export function generateRealisticHdfcBankCsv(): string {
   const demo = buildDemoThreeWayDataset();
@@ -908,13 +927,15 @@ export function generateRealisticHdfcBankCsv(): string {
     const ddmmyyyy = `${dd}/${mm}/${yyyy}`;
     return [
       ddmmyyyy,
-      `"${b.narration}"`,
+      b.narration,
       '0000000000000000',
       ddmmyyyy,
       b.debit_paise > 0 ? (b.debit_paise / 100).toFixed(2) : '',
       b.credit_paise > 0 ? (b.credit_paise / 100).toFixed(2) : '',
       (running / 100).toFixed(2),
-    ].join(',');
+    ]
+      .map(csvCell)
+      .join(',');
   });
   return [...preamble, ...rows, 'End of Statement'].join('\n');
 }

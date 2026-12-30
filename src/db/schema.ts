@@ -8,6 +8,7 @@ import {
   serial,
   text,
   timestamp,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
 
 // --- 1. Users, Invites & Governance ---
@@ -20,6 +21,8 @@ export const users = pgTable(
     email: text('email').notNull(),
     displayName: text('display_name').notNull().default(''),
     role: text('role').notNull().default('analyst'), // 'analyst' | 'finance_manager' | 'admin'
+    disabledAt: timestamp('disabled_at'), // Audit #20: Instant employee offboarding
+    disabledBy: text('disabled_by'),
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
   (t) => [index('users_email_idx').on(t.email)],
@@ -58,7 +61,10 @@ export const erpConfig = pgTable('erp_config', {
   key: text('key').notNull().unique(),
   legalEntityName: text('legal_entity_name').notNull().default('ReconOps FinTech India Pvt Ltd'),
   merchantGstin: text('merchant_gstin').notNull().default('27AABCR1234F1Z5'), // 27 = Maharashtra
+  postingMode: text('posting_mode').notNull().default('CLEARING_RECEIVABLE'), // Audit #16: 'CLEARING_RECEIVABLE' | 'DIRECT_REVENUE'
   gatewayGstinsJson: jsonb('gateway_gstins_json').notNull(),
+  gatewayClearingLedgersJson: jsonb('gateway_clearing_ledgers_json'), // Audit #16: per-gateway clearing accounts
+  bankLedgersJson: jsonb('bank_ledgers_json'), // Audit #19: per-bank-account ledger mapping
   ledgerMapJson: jsonb('ledger_map_json').notNull(),
   updatedBy: text('updated_by').notNull().default('system'),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
@@ -96,7 +102,7 @@ export const gatewayMappings = pgTable('gateway_mappings', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
-// --- 2. Normalized Rolling T+N Clearing Ledger Tables (Zero Monolithic JSONB Blobs) ---
+// --- 2. Normalized Incremental Rolling T+N Clearing Ledger Tables ---
 
 export const reconBatches = pgTable(
   'recon_batches',
@@ -123,12 +129,14 @@ export const merchantOrders = pgTable(
     id: serial('id').primaryKey(),
     orderId: text('order_id').notNull().unique(),
     merchantTxnId: text('merchant_txn_id').notNull(),
-    gateway: text('gateway').notNull().default('razorpay'),
+    gateway: text('gateway').notNull().default('unknown'),
     paymentRail: text('payment_rail').notNull(),
     cardNetwork: text('card_network').notNull().default('standard'),
     grossAmountPaise: bigint('gross_amount_paise', { mode: 'number' }).notNull().default(0),
+    convenienceFeePaise: bigint('convenience_fee_paise', { mode: 'number' }).notNull().default(0), // Audit #12
     refundAmountPaise: bigint('refund_amount_paise', { mode: 'number' }).notNull().default(0),
     expectedNetPaise: bigint('expected_net_paise', { mode: 'number' }).notNull().default(0),
+    settledGrossPaise: bigint('settled_gross_paise', { mode: 'number' }).notNull().default(0), // Audit #13
     txnTimestamp: text('txn_timestamp').notNull(),
     orderStatus: text('order_status').notNull().default('CAPTURED'),
     clearingStatus: text('clearing_status').notNull().default('CAPTURED_UNSETTLED'),
@@ -149,10 +157,11 @@ export const gatewaySettlements = pgTable(
   'gateway_settlements',
   {
     id: serial('id').primaryKey(),
-    settlementId: text('settlement_id').notNull().unique(),
-    orderId: text('order_id').notNull(),
+    settlementId: text('settlement_id').notNull().unique(), // Audit #4: line-level unique ID / deterministic hash
+    payoutBatchId: text('payout_batch_id').notNull().default(''), // Audit #4: non-unique batch settlement ID (setl_...)
+    orderId: text('order_id').notNull().default(''), // Audit #5: blank allowed for batch-level TDS/Reserve/Fee adjustments
     utrNumber: text('utr_number').notNull().default(''),
-    gateway: text('gateway').notNull().default('razorpay'),
+    gateway: text('gateway').notNull().default('unknown'),
     paymentRail: text('payment_rail').notNull(),
     cardNetwork: text('card_network').notNull().default('standard'),
     entryType: text('entry_type').notNull().default('SALE'),
@@ -175,6 +184,7 @@ export const gatewaySettlements = pgTable(
   (t) => [
     index('gw_settlements_order_idx').on(t.orderId),
     index('gw_settlements_utr_idx').on(t.utrNumber),
+    index('gw_settlements_batch_payout_idx').on(t.payoutBatchId),
     index('gw_settlements_gw_type_idx').on(t.gateway, t.entryType),
     index('gw_settlements_clearing_idx').on(t.clearingStatus),
   ],
@@ -184,13 +194,14 @@ export const bankStatements = pgTable(
   'bank_statements',
   {
     id: serial('id').primaryKey(),
-    bankTxnId: text('bank_txn_id').notNull().unique(),
+    bankTxnId: text('bank_txn_id').notNull().unique(), // Audit #6: content-fingerprinted ID across rolling/multi-bank imports
     valueDate: text('value_date').notNull(),
     utrNumber: text('utr_number').notNull(),
     creditPaise: bigint('credit_paise', { mode: 'number' }).notNull().default(0),
     debitPaise: bigint('debit_paise', { mode: 'number' }).notNull().default(0),
     narration: text('narration').notNull().default(''),
     bankAccount: text('bank_account').notNull().default(''),
+    currency: text('currency').notNull().default('INR'), // Audit #7
     sourceFormat: text('source_format').notNull().default('csv'),
     lastBatchId: integer('last_batch_id'),
     ingestedAt: timestamp('ingested_at').defaultNow().notNull(),
@@ -198,6 +209,7 @@ export const bankStatements = pgTable(
   (t) => [
     index('bank_statements_utr_idx').on(t.utrNumber),
     index('bank_statements_date_idx').on(t.valueDate),
+    index('bank_statements_acct_idx').on(t.bankAccount),
   ],
 );
 
@@ -212,11 +224,14 @@ export const matchedLedger = pgTable(
     merchantTxnId: text('merchant_txn_id').notNull(),
     settlementId: text('settlement_id').notNull(),
     utrNumber: text('utr_number').notNull(),
+    refundSettlementId: text('refund_settlement_id').notNull().default(''), // Audit #11
+    refundUtrNumber: text('refund_utr_number').notNull().default(''), // Audit #11
     gateway: text('gateway').notNull(),
     paymentRail: text('payment_rail').notNull(),
     cardNetwork: text('card_network').notNull().default('standard'),
     appliedMdrBps: integer('applied_mdr_bps').notNull().default(0),
     grossAmountPaise: bigint('gross_amount_paise', { mode: 'number' }).notNull().default(0),
+    convenienceFeePaise: bigint('convenience_fee_paise', { mode: 'number' }).notNull().default(0), // Audit #12
     refundAmountPaise: bigint('refund_amount_paise', { mode: 'number' }).notNull().default(0),
     expectedMdrPaise: bigint('expected_mdr_paise', { mode: 'number' }).notNull().default(0),
     expectedGstPaise: bigint('expected_gst_paise', { mode: 'number' }).notNull().default(0),
@@ -226,18 +241,23 @@ export const matchedLedger = pgTable(
     actualNetSettledPaise: bigint('actual_net_settled_paise', { mode: 'number' }).notNull().default(0),
     variancePaise: bigint('variance_paise', { mode: 'number' }).notNull().default(0),
     bankTxnId: text('bank_txn_id').notNull(),
+    bankAccount: text('bank_account').notNull().default(''), // Audit #19
     bankValueDate: text('bank_value_date').notNull(),
     bankUtrCreditPaise: bigint('bank_utr_credit_paise', { mode: 'number' }).notNull().default(0),
     threeWayVerified: boolean('three_way_verified').notNull().default(true),
     txnTimestamp: text('txn_timestamp').notNull(),
     settlementDate: text('settlement_date').notNull(),
+    erpPostedAt: timestamp('erp_posted_at'), // Audit #1: ERP posting idempotency
+    erpExportRef: text('erp_export_ref'),
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
   (t) => [
+    uniqueIndex('matched_ledger_order_settlement_uidx').on(t.orderId, t.settlementId),
     index('matched_ledger_batch_idx').on(t.batchId),
     index('matched_ledger_order_idx').on(t.orderId),
     index('matched_ledger_utr_idx').on(t.utrNumber),
     index('matched_ledger_gw_rail_idx').on(t.gateway, t.paymentRail),
+    index('matched_ledger_erp_posted_idx').on(t.erpPostedAt),
   ],
 );
 
@@ -250,7 +270,7 @@ export const settlementAdjustments = pgTable(
       .notNull(),
     adjustmentKey: text('adjustment_key').notNull(),
     settlementId: text('settlement_id').notNull(),
-    orderId: text('order_id').notNull(),
+    orderId: text('order_id').notNull().default(''),
     utrNumber: text('utr_number').notNull().default(''),
     gateway: text('gateway').notNull(),
     adjustmentType: text('adjustment_type').notNull(),
@@ -258,29 +278,77 @@ export const settlementAdjustments = pgTable(
     gstPaise: bigint('gst_paise', { mode: 'number' }).notNull().default(0),
     settlementDate: text('settlement_date').notNull(),
     bankConfirmed: boolean('bank_confirmed').notNull().default(false),
+    bankAccount: text('bank_account').notNull().default(''), // Audit #19
+    chargebackCaseId: integer('chargeback_case_id'), // Audit #14
+    erpPostedAt: timestamp('erp_posted_at'), // Audit #1
+    erpExportRef: text('erp_export_ref'),
     notes: text('notes').notNull().default(''),
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
   (t) => [
+    uniqueIndex('settlement_adj_key_uidx').on(t.adjustmentKey),
     index('settlement_adj_batch_idx').on(t.batchId),
     index('settlement_adj_utr_idx').on(t.utrNumber),
     index('settlement_adj_type_idx').on(t.adjustmentType),
   ],
 );
 
-// --- 3. Exceptions, Comments, Maker-Checker Approvals, Chargebacks & Jobs ---
+// --- 3. Durable Cross-Batch Ticketing, Exceptions, Comments, Maker-Checker & Chargebacks ---
+
+export const reconTickets = pgTable(
+  'recon_tickets',
+  {
+    id: serial('id').primaryKey(),
+    ticketKey: text('ticket_key').notNull().unique(), // Audit #2: stable cross-batch key (e.g. EXC_TYPE::ORDER_ID)
+    orderId: text('order_id').notNull(),
+    utrNumbers: text('utr_numbers').notNull().default(''),
+    gateway: text('gateway').notNull().default('unknown'),
+    rail: text('rail').notNull(),
+    cardNetwork: text('card_network').notNull().default('standard'),
+    exceptionType: text('exception_type').notNull(),
+    exposureSide: text('exposure_side').notNull().default('RECEIVABLE_AT_RISK'),
+    variancePaise: bigint('variance_paise', { mode: 'number' }).notNull().default(0),
+    exposurePaise: bigint('exposure_paise', { mode: 'number' }).notNull().default(0),
+    pendingTimingPaise: bigint('pending_timing_paise', { mode: 'number' }).notNull().default(0),
+    workflowStatus: text('workflow_status').notNull().default('Open'),
+    assignedTo: text('assigned_to'),
+    linkedBankUtr: text('linked_bank_utr'),
+    slaSeverity: text('sla_severity').notNull().default('P2'),
+    slaHours: integer('sla_hours').notNull().default(24),
+    slaDeadlineAt: timestamp('sla_deadline_at').notNull(),
+    detectedAt: timestamp('detected_at').defaultNow().notNull(),
+    firstBatchId: integer('first_batch_id').notNull(),
+    lastSeenBatchId: integer('last_seen_batch_id').notNull(),
+    autoClosedByBatchId: integer('auto_closed_by_batch_id'),
+    closedAt: timestamp('closed_at'),
+    diffJson: jsonb('diff_json').notNull(),
+    triageJson: jsonb('triage_json'),
+    resolutionNote: text('resolution_note'),
+    updatedBy: text('updated_by').notNull().default('system'),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (t) => [
+    index('recon_tickets_order_idx').on(t.orderId),
+    index('recon_tickets_status_sev_idx').on(t.workflowStatus, t.slaSeverity),
+    index('recon_tickets_last_batch_idx').on(t.lastSeenBatchId),
+    index('recon_tickets_sla_idx').on(t.slaDeadlineAt),
+    index('recon_tickets_assigned_idx').on(t.assignedTo),
+  ],
+);
 
 export const reconExceptions = pgTable(
   'recon_exceptions',
   {
     id: serial('id').primaryKey(),
+    ticketId: integer('ticket_id').references(() => reconTickets.id, { onDelete: 'set null' }),
+    ticketKey: text('ticket_key').notNull().default(''),
     exceptionKey: text('exception_key').notNull(),
     batchId: integer('batch_id')
       .references(() => reconBatches.id, { onDelete: 'cascade' })
       .notNull(),
     orderId: text('order_id').notNull(),
     utrNumbers: text('utr_numbers').notNull().default(''),
-    gateway: text('gateway').notNull().default('razorpay'),
+    gateway: text('gateway').notNull().default('unknown'),
     rail: text('rail').notNull(),
     cardNetwork: text('card_network').notNull().default('standard'),
     exceptionType: text('exception_type').notNull(),
@@ -304,6 +372,8 @@ export const reconExceptions = pgTable(
   },
   (t) => [
     index('recon_exc_batch_idx').on(t.batchId),
+    index('recon_exc_ticket_idx').on(t.ticketId),
+    index('recon_exc_ticket_key_idx').on(t.ticketKey),
     index('recon_exc_order_idx').on(t.orderId),
     index('recon_exc_status_sev_idx').on(t.workflowStatus, t.slaSeverity),
     index('recon_exc_sla_idx').on(t.slaDeadlineAt),
@@ -315,6 +385,8 @@ export const exceptionComments = pgTable(
   'exception_comments',
   {
     id: serial('id').primaryKey(),
+    ticketId: integer('ticket_id').references(() => reconTickets.id, { onDelete: 'cascade' }),
+    ticketKey: text('ticket_key').notNull().default(''),
     exceptionId: integer('exception_id')
       .references(() => reconExceptions.id, { onDelete: 'cascade' })
       .notNull(),
@@ -328,13 +400,19 @@ export const exceptionComments = pgTable(
     body: text('body').notNull(),
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
-  (t) => [index('exc_comments_exc_idx').on(t.exceptionId)],
+  (t) => [
+    index('exc_comments_exc_idx').on(t.exceptionId),
+    index('exc_comments_ticket_idx').on(t.ticketId),
+    index('exc_comments_ticket_key_idx').on(t.ticketKey),
+  ],
 );
 
 export const writeoffApprovals = pgTable(
   'writeoff_approvals',
   {
     id: serial('id').primaryKey(),
+    ticketId: integer('ticket_id').references(() => reconTickets.id, { onDelete: 'cascade' }),
+    ticketKey: text('ticket_key').notNull().default(''),
     exceptionId: integer('exception_id')
       .references(() => reconExceptions.id, { onDelete: 'cascade' })
       .notNull(),
@@ -355,7 +433,25 @@ export const writeoffApprovals = pgTable(
     createdAt: timestamp('created_at').defaultNow().notNull(),
     reviewedAt: timestamp('reviewed_at'),
   },
-  (t) => [index('writeoff_approvals_status_idx').on(t.status)],
+  (t) => [
+    index('writeoff_approvals_status_idx').on(t.status),
+    index('writeoff_approvals_ticket_idx').on(t.ticketId),
+  ],
+);
+
+export const bankUtrAllocations = pgTable(
+  'bank_utr_allocations',
+  {
+    id: serial('id').primaryKey(),
+    utrNumber: text('utr_number').notNull(),
+    gateway: text('gateway').notNull().default('unknown'),
+    allocationKind: text('allocation_kind').notNull(), // 'MATCHED_LEDGER' | 'MANUAL_EXCEPTION_PROOF'
+    referenceKey: text('reference_key').notNull().unique(), // e.g. 'MATCH:ORD-1:STL-1' or 'EXC:TICKET_KEY'
+    allocatedPaise: bigint('allocated_paise', { mode: 'number' }).notNull(),
+    allocatedBy: text('allocated_by').notNull().default('system'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (t) => [index('bank_utr_allocs_utr_idx').on(t.utrNumber)],
 );
 
 export const chargebackCases = pgTable(
@@ -374,6 +470,10 @@ export const chargebackCases = pgTable(
     representmentDeadline: text('representment_deadline').notNull(),
     evidenceRef: text('evidence_ref'),
     caseStatus: text('case_status').notNull().default('OPEN'), // 'OPEN' | 'EVIDENCE_SUBMITTED' | 'WON' | 'LOST' | 'ACCEPTED'
+    linkedAdjustmentKey: text('linked_adjustment_key'), // Audit #14
+    linkedTicketKey: text('linked_ticket_key'), // Audit #14
+    reversalUtr: text('reversal_utr'), // Audit #14
+    reversalVerifiedAt: timestamp('reversal_verified_at'), // Audit #14
     assignedTo: text('assigned_to'),
     notes: text('notes').notNull().default(''),
     createdBy: text('created_by').notNull().default('system'),
@@ -393,7 +493,7 @@ export const ingestionJobs = pgTable(
     jobCode: text('job_code').notNull().unique(),
     sourceKind: text('source_kind').notNull(), // 'merchant' | 'gateway' | 'bank'
     gateway: text('gateway').notNull().default('custom'),
-    format: text('format').notNull().default('csv'), // 'csv' | 'mt940' | 'camt053' | 'sftp_api'
+    format: text('format').notNull().default('csv'), // 'csv' | 'mt940' | 'camt053' | 'xlsx' | 'sftp_api' | 'webhook'
     filename: text('filename').notNull(),
     status: text('status').notNull().default('QUEUED'), // 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED'
     totalRows: integer('total_rows').notNull().default(0),
@@ -408,7 +508,7 @@ export const ingestionJobs = pgTable(
   (t) => [index('ingestion_jobs_created_idx').on(t.createdAt)],
 );
 
-// --- 4. Tamper-Evident Append-Only Audit Log (SHA-256 Hash Chain + DB Trigger) ---
+// --- 4. Tamper-Evident Append-Only Audit Log (Advisory Lock + UNIQUE prev_hash + Canonical Full-Row SHA-256) ---
 
 export const auditLogs = pgTable(
   'audit_logs',
@@ -423,6 +523,7 @@ export const auditLogs = pgTable(
     details: text('details').notNull(),
     prevHash: text('prev_hash').notNull().default('GENESIS'),
     entryHash: text('entry_hash').notNull().default(''),
+    hashVersion: integer('hash_version').notNull().default(2), // Audit #22: v2 hashes canonical JSON incl. all forensic fields
     ipAddress: text('ip_address'),
     userAgent: text('user_agent'),
     beforeJson: jsonb('before_json'),
@@ -430,6 +531,7 @@ export const auditLogs = pgTable(
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
   (t) => [
+    uniqueIndex('audit_logs_prev_hash_uidx').on(t.prevHash), // Audit #22: prevents concurrent hash-chain forks at DB level
     index('audit_logs_created_idx').on(t.createdAt),
     index('audit_logs_actor_idx').on(t.actorEmail),
   ],

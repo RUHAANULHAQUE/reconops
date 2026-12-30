@@ -3,6 +3,7 @@ import type {
   AuditLogEntry,
   ErpConfig,
   ExceptionItem,
+  GatewayProvider,
   MatchedLedgerItem,
   ReconResult,
 } from '../types/recon.ts';
@@ -11,6 +12,7 @@ import { formatINR, formatSignedINR } from './formatters.ts';
 export const DEFAULT_ERP_CONFIG: ErpConfig = {
   legalEntityName: 'ReconOps FinTech India Pvt Ltd',
   merchantGstin: '27AABCR1234F1Z5', // 27 = Maharashtra
+  postingMode: 'CLEARING_RECEIVABLE', // Default accrual accounting: settle Gateway Clearing A/c (never double-book OMS revenue)
   gatewayGstins: {
     razorpay: '29AABCR1234K1Z2', // 29 = Karnataka (Inter-state -> IGST 18%)
     cashfree: '29AAFCC1234L1Z9', // 29 = Karnataka (Inter-state -> IGST 18%)
@@ -18,22 +20,40 @@ export const DEFAULT_ERP_CONFIG: ErpConfig = {
     billdesk: '27AAACB1234N1Z8', // 27 = Maharashtra (Intra-state -> CGST 9% + SGST 9%)
     paytm: '09AAACO1234P1Z3', // 09 = Uttar Pradesh (Inter-state -> IGST 18%)
     custom: '27AAACC1234Q1Z4',
+    unknown: '27AAACC1234Q1Z4',
+  },
+  gatewayClearingLedgers: {
+    razorpay: 'Razorpay Clearing A/c',
+    cashfree: 'Cashfree Clearing A/c',
+    payu: 'PayU Clearing A/c',
+    billdesk: 'BillDesk Clearing A/c',
+    paytm: 'Paytm Clearing A/c',
+    custom: 'Payment Gateway Clearing A/c',
+    unknown: 'Unclassified Gateway Clearing A/c',
+  },
+  bankLedgers: {
+    'HDFC-CA-50200048192011': 'HDFC Current A/c 50200048192011',
+    'ICICI-CA-000905012345': 'ICICI Current A/c 000905012345',
+    'AXIS-CA-91802001234567': 'Axis Current A/c 91802001234567',
+    'SBI-CA-38901234567': 'SBI Current A/c 38901234567',
   },
   bankLedgerName: 'HDFC Current A/c 50200048192011',
   mdrExpenseLedger: 'Payment Gateway MDR Charges',
   salesClearingLedger: 'Merchant Sales Clearing A/c',
+  directRevenueLedger: 'Online Sales Revenue A/c',
   roundingVarianceLedger: 'Rounding & Recon Variance A/c',
   cgstInputLedger: 'Input CGST @ 9%',
   sgstInputLedger: 'Input SGST @ 9%',
   igstInputLedger: 'Input IGST @ 18%',
   tdsReceivableLedger: 'TDS Receivable u/s 194O',
   rollingReserveLedger: 'Payment Gateway Rolling Reserve',
-  chargebackControlLedger: 'Chargeback Disputes Control A/c',
+  chargebackControlLedger: 'Chargeback Disputes Receivable A/c',
+  chargebackLossLedger: 'Chargeback Write-off Loss A/c',
   instantRefundFeeLedger: 'Instant Refund Fee Expense',
 };
 
 /**
- * Audit Item #21: Universal CSV spreadsheet formula injection neutralization (=, +, -, @, tab, CR).
+ * Universal CSV spreadsheet formula injection neutralization (=, +, -, @, tab, CR).
  */
 export function sanitizeCsvCell(value: string | number | null | undefined): string {
   const str = String(value ?? '');
@@ -58,7 +78,7 @@ function toRupeesFixed(paise: number): string {
 }
 
 /**
- * Audit Item #10: Auto-detect IGST (18%) vs CGST (9%) + SGST (9%) from the 2-digit GSTIN State Codes
+ * Auto-detect IGST (18%) vs CGST (9%) + SGST (9%) from the 2-digit GSTIN State Codes
  * of the Merchant GSTIN vs Payment Gateway GSTIN.
  */
 export function detectGstTaxRegime(
@@ -73,7 +93,43 @@ export function detectGstTaxRegime(
   return 'INTER_STATE_IGST';
 }
 
+/**
+ * Resolves the exact corporate bank GL ledger from `erp.bankLedgers` (Audit #19).
+ */
+export function resolveBankLedgerName(
+  bankAccount: string | undefined | null,
+  erp: ErpConfig = DEFAULT_ERP_CONFIG,
+): string {
+  const raw = (bankAccount ?? '').trim();
+  if (!raw) return erp.bankLedgerName;
+  const map = erp.bankLedgers ?? DEFAULT_ERP_CONFIG.bankLedgers ?? {};
+  if (map[raw]) return map[raw];
+  const upper = raw.toUpperCase();
+  for (const [k, v] of Object.entries(map)) {
+    const ku = k.toUpperCase();
+    if (ku === upper || upper.includes(ku) || ku.includes(upper)) {
+      return v;
+    }
+  }
+  return `Bank A/c ${raw}`;
+}
+
+/**
+ * Resolves the per-gateway receivable/clearing GL ledger (Audit #16).
+ */
+export function resolveGatewayClearingLedger(
+  gateway: string,
+  erp: ErpConfig = DEFAULT_ERP_CONFIG,
+): string {
+  const key = gateway.toLowerCase();
+  const customMap = erp.gatewayClearingLedgers ?? DEFAULT_ERP_CONFIG.gatewayClearingLedgers ?? {};
+  if (customMap[key]) return customMap[key];
+  return `${key.toUpperCase()} Clearing A/c`;
+}
+
 export interface BalancedJournalLine {
+  gateway: GatewayProvider;
+  vendorGstin: string;
   accountCode: string;
   ledgerName: string;
   description: string;
@@ -81,7 +137,18 @@ export interface BalancedJournalLine {
   creditPaise: number;
 }
 
+export interface GatewayVoucherBlock {
+  gateway: GatewayProvider;
+  vendorGstin: string;
+  taxRegime: 'INTRA_STATE_CGST_SGST' | 'INTER_STATE_IGST';
+  lines: BalancedJournalLine[];
+  totalDebitPaise: number;
+  totalCreditPaise: number;
+  isBalanced: boolean;
+}
+
 export interface BalancedVoucherSummary {
+  vouchers: GatewayVoucherBlock[];
   lines: BalancedJournalLine[];
   totalDebitPaise: number;
   totalCreditPaise: number;
@@ -89,11 +156,16 @@ export interface BalancedVoucherSummary {
 }
 
 /**
- * Computes exact integer-paise double-entry journal lines for 3-way verified settlements
- * and adjustments with:
- *  - GSTIN state-code auto-detection (IGST 18% vs CGST 9% + SGST 9%) per gateway
- *  - Explicit Rounding & Recon Variance balancing line when tolerance absorbs 1–5p variance
- *  - Adjustment GST ITC separation (`gst_paise` posted to Input IGST / CGST+SGST)
+ * Computes exact integer-paise double-entry journal vouchers grouped PER GATEWAY
+ * (Audit #14, #16, #17, #18, #19):
+ *  - Per-gateway vendor GSTIN tagging & separate vouchers for GSTR-2B ITC reconciliation
+ *  - Per-bank-account cash debits using `m.bank_account` -> `erp.bankLedgers`
+ *  - Configurable `erp.postingMode`:
+ *      * `CLEARING_RECEIVABLE` (default accrual): credits per-gateway Clearing/Receivable A/c
+ *      * `DIRECT_REVENUE` (cash-book mode): credits `erp.directRevenueLedger`
+ *  - Exact 50/50 CGST + SGST split on BOTH negative deductions AND positive intra-state GST reversals
+ *  - Chargeback debit asset (`chargebackControlLedger`) vs confirmed loss (`chargebackLossLedger`)
+ *  - Exact zero-sum double-entry balancing line per gateway for tolerance-absorbed rounding differences
  */
 export function buildBalancedJournalLines(
   batchCode: string,
@@ -101,211 +173,405 @@ export function buildBalancedJournalLines(
   adjustments: AdjustmentLedgerItem[],
   erp: ErpConfig = DEFAULT_ERP_CONFIG,
 ): BalancedVoucherSummary {
-  const lines: BalancedJournalLine[] = [];
+  const postingMode = erp.postingMode ?? 'CLEARING_RECEIVABLE';
+  const directRevLedger = erp.directRevenueLedger ?? DEFAULT_ERP_CONFIG.directRevenueLedger!;
+  const cbLossLedger = erp.chargebackLossLedger ?? DEFAULT_ERP_CONFIG.chargebackLossLedger!;
 
-  const totalBankDr = matched.reduce((s, m) => s + m.actual_net_settled_paise, 0);
-  const totalMdrDr = matched.reduce((s, m) => s + m.actual_mdr_paise, 0);
-  const totalSalesCr = matched.reduce(
-    (s, m) => s + (m.gross_amount_paise - m.refund_amount_paise),
-    0,
-  );
+  // Collect all gateways present across matched settlements and adjustments
+  const gwSet = new Set<GatewayProvider>();
+  for (const m of matched) gwSet.add(m.gateway);
+  for (const a of adjustments) gwSet.add(a.gateway);
+  const gateways = Array.from(gwSet).sort();
 
-  // Split GST by gateway GSTIN state code
-  let totalCgstDr = 0;
-  let totalSgstDr = 0;
-  let totalIgstDr = 0;
+  const vouchers: GatewayVoucherBlock[] = [];
+  const allLines: BalancedJournalLine[] = [];
 
-  for (const m of matched) {
-    if (m.actual_gst_paise <= 0) continue;
-    const gwGstin = erp.gatewayGstins[m.gateway];
-    const regime = detectGstTaxRegime(erp.merchantGstin, gwGstin);
-    if (regime === 'INTRA_STATE_CGST_SGST') {
-      const half = Math.floor(m.actual_gst_paise / 2);
-      totalCgstDr += half;
-      totalSgstDr += m.actual_gst_paise - half;
-    } else {
-      totalIgstDr += m.actual_gst_paise;
-    }
-  }
+  for (const gw of gateways) {
+    const gwMatched = matched.filter((m) => m.gateway === gw);
+    const gwAdj = adjustments.filter((a) => a.gateway === gw);
+    const vendorGstin = erp.gatewayGstins[gw] ?? erp.gatewayGstins.custom ?? erp.merchantGstin;
+    const taxRegime = detectGstTaxRegime(erp.merchantGstin, vendorGstin);
+    const clearingLedger = resolveGatewayClearingLedger(gw, erp);
+    const lines: BalancedJournalLine[] = [];
 
-  if (totalBankDr > 0) {
-    lines.push({
-      accountCode: '1010',
-      ledgerName: erp.bankLedgerName,
-      description: `3-Way Verified UTR Bank Credits (${matched.length} orders) ${batchCode}`,
-      debitPaise: totalBankDr,
-      creditPaise: 0,
-    });
-  }
-  if (totalMdrDr > 0) {
-    lines.push({
-      accountCode: '5120',
-      ledgerName: erp.mdrExpenseLedger,
-      description: `Contracted Payment Gateway MDR (${batchCode})`,
-      debitPaise: totalMdrDr,
-      creditPaise: 0,
-    });
-  }
-  if (totalCgstDr > 0) {
-    lines.push({
-      accountCode: '1411',
-      ledgerName: erp.cgstInputLedger,
-      description: `Intra-state Input CGST @ 9% (Merchant GSTIN ${erp.merchantGstin})`,
-      debitPaise: totalCgstDr,
-      creditPaise: 0,
-    });
-  }
-  if (totalSgstDr > 0) {
-    lines.push({
-      accountCode: '1412',
-      ledgerName: erp.sgstInputLedger,
-      description: `Intra-state Input SGST @ 9% (Merchant GSTIN ${erp.merchantGstin})`,
-      debitPaise: totalSgstDr,
-      creditPaise: 0,
-    });
-  }
-  if (totalIgstDr > 0) {
-    lines.push({
-      accountCode: '1413',
-      ledgerName: erp.igstInputLedger,
-      description: `Inter-state Input IGST @ 18% (Merchant GSTIN ${erp.merchantGstin})`,
-      debitPaise: totalIgstDr,
-      creditPaise: 0,
-    });
-  }
-  if (totalSalesCr > 0) {
-    lines.push({
-      accountCode: '1190',
-      ledgerName: erp.salesClearingLedger,
-      description: `Cleared settled sales net of refunds (${batchCode})`,
-      debitPaise: 0,
-      creditPaise: totalSalesCr,
-    });
-  }
+    if (gwMatched.length > 0) {
+      // Group net bank movement per bank account (Audit #19)
+      const bankNetByLedger = new Map<string, { paise: number; count: number }>();
+      for (const m of gwMatched) {
+        const bLedger = resolveBankLedgerName(m.bank_account, erp);
+        const prev = bankNetByLedger.get(bLedger) ?? { paise: 0, count: 0 };
+        prev.paise += m.actual_net_settled_paise;
+        prev.count += 1;
+        bankNetByLedger.set(bLedger, prev);
+      }
 
-  // Exact zero-sum double-entry balancing line for tolerance-absorbed rounding differences
-  const settledDr = totalBankDr + totalMdrDr + totalCgstDr + totalSgstDr + totalIgstDr;
-  const roundingDiff = totalSalesCr - settledDr;
-  if (roundingDiff !== 0) {
-    lines.push({
-      accountCode: '5990',
-      ledgerName: erp.roundingVarianceLedger,
-      description: `Tolerance-absorbed rounding/paise variance (${batchCode})`,
-      debitPaise: roundingDiff > 0 ? roundingDiff : 0,
-      creditPaise: roundingDiff < 0 ? Math.abs(roundingDiff) : 0,
-    });
-  }
+      let totalBankNetSigned = 0;
+      for (const [bLedger, info] of bankNetByLedger.entries()) {
+        if (info.paise === 0) continue;
+        totalBankNetSigned += info.paise;
+        if (info.paise > 0) {
+          lines.push({
+            gateway: gw,
+            vendorGstin,
+            accountCode: '1010',
+            ledgerName: bLedger,
+            description: `${gw.toUpperCase()} 3-Way Verified Bank Credits (${info.count} entries) ${batchCode}`,
+            debitPaise: info.paise,
+            creditPaise: 0,
+          });
+        } else {
+          lines.push({
+            gateway: gw,
+            vendorGstin,
+            accountCode: '1010',
+            ledgerName: bLedger,
+            description: `${gw.toUpperCase()} Verified Net Refund Bank Debits (${info.count} entries) ${batchCode}`,
+            debitPaise: 0,
+            creditPaise: Math.abs(info.paise),
+          });
+        }
+      }
 
-  // Adjustment lines with GST ITC preservation (Audit #10)
-  for (const a of adjustments) {
-    const absTotal = Math.abs(a.amount_paise);
-    if (absTotal === 0) continue;
+      const totalMdrDr = gwMatched.reduce((s, m) => s + m.actual_mdr_paise, 0);
+      const totalGstDr = gwMatched.reduce((s, m) => s + m.actual_gst_paise, 0);
+      const totalGrossMinusRefund = gwMatched.reduce(
+        (s, m) => s + (m.gross_amount_paise - m.refund_amount_paise),
+        0,
+      );
 
-    const ledgerName =
-      a.adjustment_type === 'TDS_194O'
-        ? erp.tdsReceivableLedger
-        : a.adjustment_type.includes('RESERVE')
-          ? erp.rollingReserveLedger
-          : a.adjustment_type.includes('CHARGEBACK')
-            ? erp.chargebackControlLedger
-            : erp.instantRefundFeeLedger;
-    const clearingAcc = `${a.gateway.toUpperCase()} Nodal Clearing A/c`;
-
-    const gstPaise = Math.min(Math.max(0, a.gst_paise || 0), absTotal);
-    const basePaise = absTotal - gstPaise;
-    const regime = detectGstTaxRegime(erp.merchantGstin, erp.gatewayGstins[a.gateway]);
-
-    if (a.amount_paise < 0) {
-      if (basePaise > 0) {
+      if (totalMdrDr > 0) {
         lines.push({
-          accountCode: '2145',
-          ledgerName,
-          description: `${a.adjustment_type} ${a.order_id} (${a.utr_number || 'NO-UTR'})`,
-          debitPaise: basePaise,
+          gateway: gw,
+          vendorGstin,
+          accountCode: '5120',
+          ledgerName: erp.mdrExpenseLedger,
+          description: `${gw.toUpperCase()} Contracted MDR [GSTIN ${vendorGstin}] (${batchCode})`,
+          debitPaise: totalMdrDr,
           creditPaise: 0,
         });
+      } else if (totalMdrDr < 0) {
+        lines.push({
+          gateway: gw,
+          vendorGstin,
+          accountCode: '5120',
+          ledgerName: erp.mdrExpenseLedger,
+          description: `${gw.toUpperCase()} MDR Reversal on Refunds [GSTIN ${vendorGstin}] (${batchCode})`,
+          debitPaise: 0,
+          creditPaise: Math.abs(totalMdrDr),
+        });
       }
-      if (gstPaise > 0) {
-        if (regime === 'INTRA_STATE_CGST_SGST') {
-          const c = Math.floor(gstPaise / 2);
-          const s = gstPaise - c;
-          if (c > 0) {
+
+      if (totalGstDr > 0) {
+        if (taxRegime === 'INTRA_STATE_CGST_SGST') {
+          const cgstDr = Math.floor(totalGstDr / 2);
+          const sgstDr = totalGstDr - cgstDr;
+          if (cgstDr > 0) {
             lines.push({
+              gateway: gw,
+              vendorGstin,
               accountCode: '1411',
               ledgerName: erp.cgstInputLedger,
-              description: `Input CGST ITC on ${a.adjustment_type} (${a.settlement_id})`,
-              debitPaise: c,
+              description: `${gw.toUpperCase()} Intra-state Input CGST @ 9% [Vendor GSTIN ${vendorGstin}]`,
+              debitPaise: cgstDr,
               creditPaise: 0,
             });
           }
-          if (s > 0) {
+          if (sgstDr > 0) {
             lines.push({
+              gateway: gw,
+              vendorGstin,
               accountCode: '1412',
               ledgerName: erp.sgstInputLedger,
-              description: `Input SGST ITC on ${a.adjustment_type} (${a.settlement_id})`,
-              debitPaise: s,
+              description: `${gw.toUpperCase()} Intra-state Input SGST @ 9% [Vendor GSTIN ${vendorGstin}]`,
+              debitPaise: sgstDr,
               creditPaise: 0,
             });
           }
         } else {
           lines.push({
+            gateway: gw,
+            vendorGstin,
             accountCode: '1413',
             ledgerName: erp.igstInputLedger,
-            description: `Input IGST ITC on ${a.adjustment_type} (${a.settlement_id})`,
-            debitPaise: gstPaise,
+            description: `${gw.toUpperCase()} Inter-state Input IGST @ 18% [Vendor GSTIN ${vendorGstin}]`,
+            debitPaise: totalGstDr,
             creditPaise: 0,
           });
         }
+      } else if (totalGstDr < 0) {
+        const absGst = Math.abs(totalGstDr);
+        if (taxRegime === 'INTRA_STATE_CGST_SGST') {
+          const cgstCr = Math.floor(absGst / 2);
+          const sgstCr = absGst - cgstCr;
+          if (cgstCr > 0) {
+            lines.push({
+              gateway: gw,
+              vendorGstin,
+              accountCode: '1411',
+              ledgerName: erp.cgstInputLedger,
+              description: `${gw.toUpperCase()} Intra-state Input CGST Reversal @ 9% [Vendor GSTIN ${vendorGstin}]`,
+              debitPaise: 0,
+              creditPaise: cgstCr,
+            });
+          }
+          if (sgstCr > 0) {
+            lines.push({
+              gateway: gw,
+              vendorGstin,
+              accountCode: '1412',
+              ledgerName: erp.sgstInputLedger,
+              description: `${gw.toUpperCase()} Intra-state Input SGST Reversal @ 9% [Vendor GSTIN ${vendorGstin}]`,
+              debitPaise: 0,
+              creditPaise: sgstCr,
+            });
+          }
+        } else {
+          lines.push({
+            gateway: gw,
+            vendorGstin,
+            accountCode: '1413',
+            ledgerName: erp.igstInputLedger,
+            description: `${gw.toUpperCase()} Inter-state Input IGST Reversal @ 18% [Vendor GSTIN ${vendorGstin}]`,
+            debitPaise: 0,
+            creditPaise: absGst,
+          });
+        }
       }
-      lines.push({
-        accountCode: '1191',
-        ledgerName: clearingAcc,
-        description: `Offset ${a.settlement_id}`,
-        debitPaise: 0,
-        creditPaise: absTotal,
-      });
-    } else {
-      lines.push({
-        accountCode: '1191',
-        ledgerName: clearingAcc,
-        description: `${a.adjustment_type} ${a.order_id} (${a.utr_number || 'NO-UTR'})`,
-        debitPaise: absTotal,
-        creditPaise: 0,
-      });
-      if (basePaise > 0) {
+
+      // Credit side governed by Audit #16 (CLEARING_RECEIVABLE default vs DIRECT_REVENUE)
+      const creditLedger = postingMode === 'DIRECT_REVENUE' ? directRevLedger : clearingLedger;
+      const creditAcctCode = postingMode === 'DIRECT_REVENUE' ? '4010' : '1190';
+      const creditLabel =
+        postingMode === 'DIRECT_REVENUE'
+          ? `${gw.toUpperCase()} Direct Net Sales Revenue (${batchCode})`
+          : `${gw.toUpperCase()} Clearing Receivable Settled net of refunds (${batchCode})`;
+
+      if (totalGrossMinusRefund > 0) {
         lines.push({
-          accountCode: '2145',
-          ledgerName,
-          description: `Release/Reversal ${a.settlement_id}`,
+          gateway: gw,
+          vendorGstin,
+          accountCode: creditAcctCode,
+          ledgerName: creditLedger,
+          description: creditLabel,
           debitPaise: 0,
-          creditPaise: basePaise,
+          creditPaise: totalGrossMinusRefund,
+        });
+      } else if (totalGrossMinusRefund < 0) {
+        lines.push({
+          gateway: gw,
+          vendorGstin,
+          accountCode: creditAcctCode,
+          ledgerName: creditLedger,
+          description: `${gw.toUpperCase()} Net Refund Reversal (${batchCode})`,
+          debitPaise: Math.abs(totalGrossMinusRefund),
+          creditPaise: 0,
         });
       }
-      if (gstPaise > 0) {
+
+      // Exact zero-sum double-entry balancing line for tolerance-absorbed rounding differences
+      const signedDrMinusCr = totalBankNetSigned + totalMdrDr + totalGstDr - totalGrossMinusRefund;
+      if (signedDrMinusCr !== 0) {
         lines.push({
-          accountCode: '1413',
-          ledgerName: regime === 'INTRA_STATE_CGST_SGST' ? erp.cgstInputLedger : erp.igstInputLedger,
-          description: `GST ITC Reversal on ${a.adjustment_type} (${a.settlement_id})`,
-          debitPaise: 0,
-          creditPaise: gstPaise,
+          gateway: gw,
+          vendorGstin,
+          accountCode: '5990',
+          ledgerName: erp.roundingVarianceLedger,
+          description: `${gw.toUpperCase()} Tolerance-absorbed paise variance (${batchCode})`,
+          debitPaise: signedDrMinusCr < 0 ? Math.abs(signedDrMinusCr) : 0,
+          creditPaise: signedDrMinusCr > 0 ? signedDrMinusCr : 0,
         });
       }
     }
+
+    // Adjustment lines with GST ITC preservation & exact intra-state CGST/SGST reversal split (Audit #14 & #18)
+    for (const a of gwAdj) {
+      const absTotal = Math.abs(a.amount_paise);
+      if (absTotal === 0) continue;
+
+      const isConfirmedChargebackLoss =
+        a.adjustment_type === 'CHARGEBACK_DEBIT' &&
+        (a.case_status === 'LOST' || a.case_status === 'ACCEPTED');
+
+      const ledgerName =
+        a.adjustment_type === 'TDS_194O'
+          ? erp.tdsReceivableLedger
+          : a.adjustment_type.includes('RESERVE')
+            ? erp.rollingReserveLedger
+            : a.adjustment_type.includes('CHARGEBACK')
+              ? isConfirmedChargebackLoss
+                ? cbLossLedger
+                : erp.chargebackControlLedger
+              : erp.instantRefundFeeLedger;
+      const acctCode =
+        a.adjustment_type === 'TDS_194O'
+          ? '1450'
+          : a.adjustment_type.includes('RESERVE')
+            ? '1460'
+            : a.adjustment_type.includes('CHARGEBACK')
+              ? isConfirmedChargebackLoss
+                ? '5850'
+                : '1470'
+              : '5125';
+
+      const gstPaise = Math.min(Math.max(0, a.gst_paise || 0), absTotal);
+      const basePaise = absTotal - gstPaise;
+
+      if (a.amount_paise < 0) {
+        if (basePaise > 0) {
+          lines.push({
+            gateway: gw,
+            vendorGstin,
+            accountCode: acctCode,
+            ledgerName,
+            description: `${a.adjustment_type} ${a.order_id || a.settlement_id} (${a.utr_number || 'NO-UTR'}) [GSTIN ${vendorGstin}]`,
+            debitPaise: basePaise,
+            creditPaise: 0,
+          });
+        }
+        if (gstPaise > 0) {
+          if (taxRegime === 'INTRA_STATE_CGST_SGST') {
+            const c = Math.floor(gstPaise / 2);
+            const s = gstPaise - c;
+            if (c > 0) {
+              lines.push({
+                gateway: gw,
+                vendorGstin,
+                accountCode: '1411',
+                ledgerName: erp.cgstInputLedger,
+                description: `Input CGST ITC on ${a.adjustment_type} (${a.settlement_id}) [GSTIN ${vendorGstin}]`,
+                debitPaise: c,
+                creditPaise: 0,
+              });
+            }
+            if (s > 0) {
+              lines.push({
+                gateway: gw,
+                vendorGstin,
+                accountCode: '1412',
+                ledgerName: erp.sgstInputLedger,
+                description: `Input SGST ITC on ${a.adjustment_type} (${a.settlement_id}) [GSTIN ${vendorGstin}]`,
+                debitPaise: s,
+                creditPaise: 0,
+              });
+            }
+          } else {
+            lines.push({
+              gateway: gw,
+              vendorGstin,
+              accountCode: '1413',
+              ledgerName: erp.igstInputLedger,
+              description: `Input IGST ITC on ${a.adjustment_type} (${a.settlement_id}) [GSTIN ${vendorGstin}]`,
+              debitPaise: gstPaise,
+              creditPaise: 0,
+            });
+          }
+        }
+        lines.push({
+          gateway: gw,
+          vendorGstin,
+          accountCode: '1191',
+          ledgerName: clearingLedger,
+          description: `Offset ${a.adjustment_type} ${a.settlement_id}`,
+          debitPaise: 0,
+          creditPaise: absTotal,
+        });
+      } else {
+        // Positive adjustment (e.g. Rolling Reserve Release, Chargeback Reversal, Fee Credit Note)
+        const bankOrClearingLedger = a.bank_account
+          ? resolveBankLedgerName(a.bank_account, erp)
+          : clearingLedger;
+        lines.push({
+          gateway: gw,
+          vendorGstin,
+          accountCode: a.bank_account ? '1010' : '1191',
+          ledgerName: bankOrClearingLedger,
+          description: `${a.adjustment_type} ${a.order_id || a.settlement_id} (${a.utr_number || 'NO-UTR'})`,
+          debitPaise: absTotal,
+          creditPaise: 0,
+        });
+        if (basePaise > 0) {
+          lines.push({
+            gateway: gw,
+            vendorGstin,
+            accountCode: acctCode,
+            ledgerName,
+            description: `Release/Reversal ${a.settlement_id} [GSTIN ${vendorGstin}]`,
+            debitPaise: 0,
+            creditPaise: basePaise,
+          });
+        }
+        // Audit #18: Intra-state positive adjustment GST reversal MUST split 50/50 CGST (1411) + SGST (1412)!
+        if (gstPaise > 0) {
+          if (taxRegime === 'INTRA_STATE_CGST_SGST') {
+            const c = Math.floor(gstPaise / 2);
+            const s = gstPaise - c;
+            if (c > 0) {
+              lines.push({
+                gateway: gw,
+                vendorGstin,
+                accountCode: '1411',
+                ledgerName: erp.cgstInputLedger,
+                description: `Intra-state CGST ITC Reversal on ${a.adjustment_type} (${a.settlement_id}) [GSTIN ${vendorGstin}]`,
+                debitPaise: 0,
+                creditPaise: c,
+              });
+            }
+            if (s > 0) {
+              lines.push({
+                gateway: gw,
+                vendorGstin,
+                accountCode: '1412',
+                ledgerName: erp.sgstInputLedger,
+                description: `Intra-state SGST ITC Reversal on ${a.adjustment_type} (${a.settlement_id}) [GSTIN ${vendorGstin}]`,
+                debitPaise: 0,
+                creditPaise: s,
+              });
+            }
+          } else {
+            lines.push({
+              gateway: gw,
+              vendorGstin,
+              accountCode: '1413',
+              ledgerName: erp.igstInputLedger,
+              description: `Inter-state IGST ITC Reversal on ${a.adjustment_type} (${a.settlement_id}) [GSTIN ${vendorGstin}]`,
+              debitPaise: 0,
+              creditPaise: gstPaise,
+            });
+          }
+        }
+      }
+    }
+
+    if (lines.length > 0) {
+      const gwDebit = lines.reduce((s, l) => s + l.debitPaise, 0);
+      const gwCredit = lines.reduce((s, l) => s + l.creditPaise, 0);
+      vouchers.push({
+        gateway: gw,
+        vendorGstin,
+        taxRegime,
+        lines,
+        totalDebitPaise: gwDebit,
+        totalCreditPaise: gwCredit,
+        isBalanced: gwDebit === gwCredit,
+      });
+      allLines.push(...lines);
+    }
   }
 
-  const totalDebitPaise = lines.reduce((s, l) => s + l.debitPaise, 0);
-  const totalCreditPaise = lines.reduce((s, l) => s + l.creditPaise, 0);
+  const totalDebitPaise = allLines.reduce((s, l) => s + l.debitPaise, 0);
+  const totalCreditPaise = allLines.reduce((s, l) => s + l.creditPaise, 0);
   return {
-    lines,
+    vouchers,
+    lines: allLines,
     totalDebitPaise,
     totalCreditPaise,
-    isBalanced: totalDebitPaise === totalCreditPaise,
+    isBalanced: totalDebitPaise === totalCreditPaise && vouchers.every((v) => v.isBalanced),
   };
 }
 
 /**
- * Audit Item #10: Tally Prime TallyXML Receipt & Journal Voucher Batch with GSTIN auto-detected
- * IGST vs CGST/SGST, balanced zero-sum rounding variance line, adjustment GST ITC, and configurable CoA.
+ * Tally Prime TallyXML Journal Batch emitting ONE balanced <VOUCHER> per Payment Gateway
+ * with per-gateway Vendor GSTIN for GSTR-2B ITC compliance & per-bank-account debits.
  */
 export function buildTallyXml(
   batchCode: string,
@@ -315,16 +581,33 @@ export function buildTallyXml(
 ): string {
   const journal = buildBalancedJournalLines(batchCode, matched, adjustments, erp);
   const dateTag = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const mode = erp.postingMode ?? 'CLEARING_RECEIVABLE';
 
-  const ledgerEntriesXml = journal.lines
-    .map((line) => {
-      const isDebit = line.debitPaise > 0;
-      const amt = toRupeesFixed(isDebit ? line.debitPaise : line.creditPaise);
-      return `            <ALLLEDGERENTRIES.LIST>
+  const voucherBlocksXml = journal.vouchers
+    .map((voucher) => {
+      const ledgerEntriesXml = voucher.lines
+        .map((line) => {
+          const isDebit = line.debitPaise > 0;
+          const amt = toRupeesFixed(isDebit ? line.debitPaise : line.creditPaise);
+          return `            <ALLLEDGERENTRIES.LIST>
               <LEDGERNAME>${escapeXml(line.ledgerName)}</LEDGERNAME>
               <ISDEEMEDPOSITIVE>${isDebit ? 'Yes' : 'No'}</ISDEEMEDPOSITIVE>
               <AMOUNT>${isDebit ? `-${amt}` : amt}</AMOUNT>
             </ALLLEDGERENTRIES.LIST>`;
+        })
+        .join('\n');
+
+      return `        <TALLYMESSAGE xmlns:UDF="TallyUDF">
+          <VOUCHER VCHTYPE="Journal" ACTION="Create">
+            <DATE>${dateTag}</DATE>
+            <VOUCHERTYPENAME>Journal</VOUCHERTYPENAME>
+            <REFERENCE>${escapeXml(`${batchCode}-${voucher.gateway.toUpperCase()}`)}</REFERENCE>
+            <PARTYLEDGERNAME>${escapeXml(resolveGatewayClearingLedger(voucher.gateway, erp))}</PARTYLEDGERNAME>
+            <PARTYGSTIN>${escapeXml(voucher.vendorGstin)}</PARTYGSTIN>
+            <NARRATION>${escapeXml(`ReconOps 3-Way Verified Batch ${batchCode} | Gateway=${voucher.gateway.toUpperCase()} | VendorGSTIN=${voucher.vendorGstin} | Regime=${voucher.taxRegime} | Mode=${mode} | MerchantGSTIN=${erp.merchantGstin} | Balanced Dr=Cr=${toRupeesFixed(voucher.totalDebitPaise)}`)}</NARRATION>
+${ledgerEntriesXml}
+          </VOUCHER>
+        </TALLYMESSAGE>`;
     })
     .join('\n');
 
@@ -342,14 +625,7 @@ export function buildTallyXml(
         </STATICVARIABLES>
       </REQUESTDESC>
       <REQUESTDATA>
-        <TALLYMESSAGE xmlns:UDF="TallyUDF">
-          <VOUCHER VCHTYPE="Journal" ACTION="Create">
-            <DATE>${dateTag}</DATE>
-            <VOUCHERTYPENAME>Journal</VOUCHERTYPENAME>
-            <NARRATION>${escapeXml(`ReconOps 3-Way Verified Batch ${batchCode} | Entity=${erp.legalEntityName} | GSTIN=${erp.merchantGstin} | Balanced Dr=Cr=${toRupeesFixed(journal.totalDebitPaise)}`)}</NARRATION>
-${ledgerEntriesXml}
-          </VOUCHER>
-        </TALLYMESSAGE>
+${voucherBlocksXml}
       </REQUESTDATA>
     </IMPORTDATA>
   </BODY>
@@ -357,7 +633,7 @@ ${ledgerEntriesXml}
 }
 
 /**
- * Zoho Books Manual Journal Import CSV (Balanced Double-Entry + GSTIN-Aware Tax + Formula-Safe).
+ * Zoho Books Manual Journal Import CSV (Per-Gateway Balanced Vouchers + GSTR-2B Vendor GSTIN + Formula-Safe).
  */
 export function buildZohoBooksCsv(
   batchCode: string,
@@ -366,21 +642,22 @@ export function buildZohoBooksCsv(
   erp: ErpConfig = DEFAULT_ERP_CONFIG,
 ): string {
   const header =
-    'Journal Date,Reference Number,Journal Number Prefix,Notes,Account,Description,Debit,Credit,Currency Code';
+    'Journal Date,Reference Number,Journal Number Prefix,Notes,Account,Description,Debit,Credit,Currency Code,Vendor GSTIN';
   const today = new Date().toISOString().slice(0, 10);
   const journal = buildBalancedJournalLines(batchCode, matched, adjustments, erp);
 
   const rows = journal.lines.map((line) =>
     [
       today,
-      batchCode,
+      `${batchCode}-${line.gateway.toUpperCase()}`,
       'RECON-',
-      `${erp.legalEntityName} (${erp.merchantGstin}) 3-Way Verified Batch ${batchCode}`,
+      `${erp.legalEntityName} (${erp.merchantGstin}) | ${line.gateway.toUpperCase()} (${line.vendorGstin}) | ${batchCode}`,
       line.ledgerName,
       line.description,
       line.debitPaise > 0 ? toRupeesFixed(line.debitPaise) : '0.00',
       line.creditPaise > 0 ? toRupeesFixed(line.creditPaise) : '0.00',
       'INR',
+      line.vendorGstin,
     ]
       .map(sanitizeCsvCell)
       .join(','),
@@ -390,7 +667,7 @@ export function buildZohoBooksCsv(
 }
 
 /**
- * NetSuite Journal Entry Import CSV (Balanced Double-Entry + Configurable Subsidiary + Formula-Safe).
+ * NetSuite Journal Entry Import CSV (Per-Gateway External IDs + Per-Bank Ledgers + Formula-Safe).
  */
 export function buildNetSuiteCsv(
   batchCode: string,
@@ -399,13 +676,13 @@ export function buildNetSuiteCsv(
   erp: ErpConfig = DEFAULT_ERP_CONFIG,
 ): string {
   const header =
-    'External ID,TranDate,Subsidiary,Currency,Account Number,Account Name,Debit,Credit,Memo,Department';
+    'External ID,TranDate,Subsidiary,Currency,Account Number,Account Name,Debit,Credit,Memo,Department,Vendor GSTIN';
   const today = new Date().toISOString().slice(0, 10);
   const journal = buildBalancedJournalLines(batchCode, matched, adjustments, erp);
 
   const rows = journal.lines.map((line) =>
     [
-      `JE-${batchCode}`,
+      `JE-${batchCode}-${line.gateway.toUpperCase()}`,
       today,
       erp.legalEntityName,
       'INR',
@@ -415,6 +692,7 @@ export function buildNetSuiteCsv(
       line.creditPaise > 0 ? toRupeesFixed(line.creditPaise) : '',
       line.description,
       'Payment Operations',
+      line.vendorGstin,
     ]
       .map(sanitizeCsvCell)
       .join(','),
@@ -424,10 +702,11 @@ export function buildNetSuiteCsv(
 }
 
 /**
- * Formula-safe Audit Log CSV export (Audit Item #21).
+ * Formula-safe Audit Log CSV export with forensic fields (Audit #22).
  */
 export function buildAuditCsv(logs: AuditLogEntry[]): string {
-  const header = 'id,created_at,actor_email,actor_role,action,target,details,prev_hash,entry_hash';
+  const header =
+    'id,created_at,actor_email,actor_role,action,target,details,ip_address,user_agent,hash_version,before_json,after_json,prev_hash,entry_hash';
   const rows = logs.map((l) =>
     [
       l.id,
@@ -437,6 +716,11 @@ export function buildAuditCsv(logs: AuditLogEntry[]): string {
       l.action,
       l.target,
       l.details,
+      l.ip_address ?? '',
+      l.user_agent ?? '',
+      l.hash_version ?? 1,
+      l.before_json ? JSON.stringify(l.before_json) : '',
+      l.after_json ? JSON.stringify(l.after_json) : '',
       l.prev_hash ?? '',
       l.entry_hash ?? '',
     ]

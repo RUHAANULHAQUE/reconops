@@ -15,6 +15,7 @@ export type GatewayProvider =
   | 'payu'
   | 'billdesk'
   | 'paytm'
+  | 'phonepe'
   | 'custom'
   | 'unknown';
 
@@ -24,16 +25,19 @@ export type AdjustmentType =
   | 'INSTANT_REFUND_FEE'
   | 'ROLLING_RESERVE_HOLD'
   | 'ROLLING_RESERVE_RELEASE'
-  | 'TDS_194O';
+  | 'TDS_194O'
+  | 'FEE_ADJUSTMENT';
 
 export type GatewayEntryType = 'SALE' | 'REFUND' | AdjustmentType;
 
 export type ClearingStatus =
   | 'CAPTURED_UNSETTLED'
+  | 'PARTIALLY_SETTLED'
   | 'GATEWAY_SETTLED_PENDING_BANK'
   | 'THREE_WAY_MATCHED'
   | 'NON_CAPTURE_EXCLUDED'
   | 'EXCEPTION_HOLD'
+  | 'RESOLVED_CLOSED'
   | 'WRITTEN_OFF';
 
 export type ExceptionType =
@@ -43,6 +47,7 @@ export type ExceptionType =
   | 'DUPLICATE_MERCHANT_ORDER'
   | 'UNCAPTURED_SETTLED'
   | 'AMOUNT_MISMATCH'
+  | 'PARTIAL_CAPTURE_PENDING'
   | 'REFUND_MISMATCH'
   | 'FEE_OR_GST_VARIANCE'
   | 'TIMING_CUTOFF_DELAY'
@@ -50,6 +55,7 @@ export type ExceptionType =
   | 'BANK_AMOUNT_MISMATCH'
   | 'UNMATCHED_BANK_CREDIT'
   | 'CHARGEBACK_DISPUTE'
+  | 'UNCOLLECTED_CHARGEBACK_WIN'
   | 'RESERVE_OR_TDS_VARIANCE';
 
 export type ExposureSide =
@@ -72,6 +78,8 @@ export type UserRole = 'analyst' | 'finance_manager' | 'admin';
 export type FeeMode = 'bps' | 'flat' | 'max_flat_bps' | 'flat_plus_bps';
 export type FeeBearer = 'MERCHANT' | 'CUSTOMER';
 
+export type ErpPostingMode = 'CLEARING_RECEIVABLE' | 'DIRECT_REVENUE';
+
 export interface PolicySettings {
   gstRateBps: number; // 1800 = 18.00%
   tolerancePaise: number; // 5 = ₹0.05
@@ -86,17 +94,22 @@ export interface PolicySettings {
 export interface ErpConfig {
   legalEntityName: string;
   merchantGstin: string; // e.g. 27AABCR1234F1Z5 (state code = first 2 digits)
+  postingMode: ErpPostingMode; // 'CLEARING_RECEIVABLE' (accrual default) | 'DIRECT_REVENUE' (cash basis)
   gatewayGstins: Record<string, string>; // gateway -> GSTIN
-  bankLedgerName: string;
+  gatewayClearingLedgers: Record<string, string>; // gateway -> e.g. 'Razorpay Clearing A/c'
+  bankLedgers: Record<string, string>; // bank_account prefix/key -> ERP Bank Ledger Name
+  bankLedgerName: string; // default fallback bank ledger
   mdrExpenseLedger: string;
-  salesClearingLedger: string;
+  salesClearingLedger: string; // fallback clearing ledger
+  directRevenueLedger: string; // used when postingMode === 'DIRECT_REVENUE'
   roundingVarianceLedger: string;
   cgstInputLedger: string;
   sgstInputLedger: string;
   igstInputLedger: string;
   tdsReceivableLedger: string;
   rollingReserveLedger: string;
-  chargebackControlLedger: string;
+  chargebackControlLedger: string; // recoverable Dispute Receivable asset
+  chargebackLossLedger: string; // expense ledger booked only when dispute is LOST/ACCEPTED
   instantRefundFeeLedger: string;
   updatedBy?: string;
   updatedAt?: string;
@@ -125,8 +138,10 @@ export interface MerchantOrderRecord {
   payment_rail: PaymentRail;
   card_network: CardNetwork;
   gross_amount_paise: number;
+  convenience_fee_paise?: number; // customer-borne surcharge if collected on top of base order
   refund_amount_paise: number;
   expected_net_paise: number;
+  settled_gross_paise?: number; // cumulative captured/settled gross across split captures
   txn_timestamp: string;
   order_status: string;
   clearing_status?: ClearingStatus;
@@ -134,8 +149,9 @@ export interface MerchantOrderRecord {
 }
 
 export interface GatewaySettlementRecord {
-  settlement_id: string;
-  order_id: string;
+  settlement_id: string; // strictly unique line-level settlement/entity ID
+  payout_batch_id?: string; // non-unique batch payout ID (Razorpay setl_..., Cashfree CF_SETTLEMENT_ID, etc.)
+  order_id: string; // may be blank for batch-level TDS_194O, ROLLING_RESERVE_*, FEE_ADJUSTMENT
   utr_number: string;
   gateway: GatewayProvider;
   payment_rail: PaymentRail;
@@ -147,7 +163,7 @@ export interface GatewaySettlementRecord {
   gst_on_mdr_paise: number;
   tds_paise: number;
   reserve_paise: number;
-  adjustment_paise: number; // signed paise for chargeback/reserve/instant-refund fee
+  adjustment_paise: number; // signed paise for chargeback/reserve/instant-refund/fee adjustment
   net_settled_paise: number;
   settlement_date: string;
   gateway_status: string;
@@ -163,7 +179,8 @@ export interface BankStatementRecord {
   debit_paise: number;
   narration: string;
   bank_account: string;
-  source_format?: 'csv' | 'mt940' | 'camt053';
+  currency?: string;
+  source_format?: 'csv' | 'mt940' | 'camt053' | 'xlsx';
 }
 
 export interface AdjustmentLedgerItem {
@@ -177,6 +194,11 @@ export interface AdjustmentLedgerItem {
   gst_paise: number;
   settlement_date: string;
   bank_confirmed: boolean;
+  bank_account?: string;
+  chargeback_case_id?: number | null;
+  case_status?: 'OPEN' | 'EVIDENCE_SUBMITTED' | 'WON' | 'LOST' | 'ACCEPTED' | null;
+  erp_posted_at?: string | null;
+  erp_export_ref?: string | null;
   notes: string;
 }
 
@@ -185,11 +207,14 @@ export interface MatchedLedgerItem {
   merchant_txn_id: string;
   settlement_id: string;
   utr_number: string;
+  refund_settlement_id?: string;
+  refund_utr_number?: string;
   gateway: GatewayProvider;
   payment_rail: PaymentRail;
   card_network: CardNetwork;
   applied_mdr_bps: number;
   gross_amount_paise: number;
+  convenience_fee_paise?: number;
   refund_amount_paise: number;
   expected_mdr_paise: number;
   expected_gst_paise: number;
@@ -199,11 +224,14 @@ export interface MatchedLedgerItem {
   actual_net_settled_paise: number;
   variance_paise: number;
   bank_txn_id: string;
+  bank_account?: string;
   bank_value_date: string;
   bank_utr_credit_paise: number;
   three_way_verified: boolean;
   txn_timestamp: string;
   settlement_date: string;
+  erp_posted_at?: string | null;
+  erp_export_ref?: string | null;
 }
 
 export interface GeminiTriageResult {
@@ -225,6 +253,8 @@ export interface GeminiTriageResult {
 
 export interface ExceptionComment {
   id: number;
+  ticket_id?: number | null;
+  ticket_key?: string;
   order_id: string;
   author_email: string;
   author_role: UserRole;
@@ -235,6 +265,8 @@ export interface ExceptionComment {
 export interface WriteoffApprovalItem {
   id: number;
   exception_id: number;
+  ticket_id?: number | null;
+  ticket_key?: string;
   batch_id: number;
   order_id: string;
   request_type: 'WRITEOFF' | 'HIGH_VALUE_RESOLUTION';
@@ -265,6 +297,10 @@ export interface ChargebackCaseItem {
   representment_deadline: string;
   evidence_ref: string | null;
   case_status: 'OPEN' | 'EVIDENCE_SUBMITTED' | 'WON' | 'LOST' | 'ACCEPTED';
+  linked_adjustment_key?: string | null;
+  linked_ticket_key?: string | null;
+  reversal_utr?: string | null;
+  reversal_verified_at?: string | null;
   assigned_to: string | null;
   notes: string;
   updated_at: string;
@@ -275,7 +311,7 @@ export interface IngestionJobItem {
   job_code: string;
   source_kind: 'merchant' | 'gateway' | 'bank';
   gateway: string;
-  format: 'csv' | 'mt940' | 'camt053' | 'sftp_api';
+  format: 'csv' | 'mt940' | 'camt053' | 'xlsx' | 'sftp_api' | 'webhook';
   filename: string;
   status: 'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED';
   total_rows: number;
@@ -291,6 +327,10 @@ export interface IngestionJobItem {
 export interface ExceptionItem {
   id: string;
   db_id?: number;
+  ticket_id?: number;
+  ticket_key?: string;
+  first_batch_id?: number;
+  last_seen_batch_id?: number;
   order_id: string;
   utr_numbers: string[];
   gateway: GatewayProvider;
@@ -386,12 +426,29 @@ export interface ReconSummary {
   byGateway: GatewaySummary[];
 }
 
+export interface ChargebackSignal {
+  orderId: string;
+  settlementId: string;
+  adjustmentKey: string;
+  utrNumber: string;
+  gateway: GatewayProvider;
+  amountPaise: number;
+  type: 'DEBIT' | 'REVERSAL';
+  settlementDate: string;
+  bankConfirmed: boolean;
+}
+
 export interface ReconResult {
   matched: MatchedLedgerItem[];
   exceptions: ExceptionItem[];
   adjustments: AdjustmentLedgerItem[];
-  orderClearingUpdates: Array<{ orderId: string; clearingStatus: ClearingStatus }>;
+  orderClearingUpdates: Array<{
+    orderId: string;
+    clearingStatus: ClearingStatus;
+    settledGrossPaise?: number;
+  }>;
   gatewayClearingUpdates: Array<{ settlementId: string; clearingStatus: ClearingStatus }>;
+  chargebackSignals?: ChargebackSignal[];
   summary: ReconSummary;
   cutoffIso: string;
 }
@@ -418,6 +475,9 @@ export interface AuditLogEntry {
   entry_hash?: string;
   ip_address?: string | null;
   user_agent?: string | null;
+  before_json?: unknown;
+  after_json?: unknown;
+  hash_version?: number;
   created_at: string;
 }
 
@@ -427,6 +487,7 @@ export interface AuthUserProfile {
   email: string;
   displayName: string;
   role: UserRole;
+  disabledAt?: string | null;
 }
 
 export interface InvitedUserItem {

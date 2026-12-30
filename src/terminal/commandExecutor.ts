@@ -10,11 +10,17 @@ import {
   recomputeSummaryForExceptions,
   runThreeWayReconciliation,
 } from '../engine/reconEngine.ts';
-import { requestAiTriage, requestBatchAiTriage } from '../services/triageService.ts';
+import {
+  buildDeterministicLocalTriage,
+  requestAiTriage,
+  requestAiTriageByTarget,
+  requestBatchAiTriage,
+} from '../services/triageService.ts';
 import type {
   CardNetwork,
   ChargebackCaseItem,
   ErpConfig,
+  ErpPostingMode,
   ExceptionItem,
   FeeBearer,
   FeeMode,
@@ -59,6 +65,14 @@ function flagStr(flags: Record<string, string | boolean>, key: string): string |
 
 function flagBool(flags: Record<string, string | boolean>, key: string): boolean {
   return flags[key] === true;
+}
+
+function csvEscapeCell(val: string | number | null | undefined): string {
+  const s = String(val ?? '');
+  if (/[",\r\n]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
 }
 
 function appendLocalAudit(
@@ -185,6 +199,7 @@ export async function persistAndReconcile(
     batchCode?: string;
     label?: string;
     cutoffIso?: string;
+    reconcileFullPool?: boolean;
     merchantRows?: ReturnType<TerminalActions['getState']>['merchantRows'];
     gatewayRows?: ReturnType<TerminalActions['getState']>['gatewayRows'];
     bankRows?: ReturnType<TerminalActions['getState']>['bankRows'];
@@ -194,12 +209,17 @@ export async function persistAndReconcile(
   const batchCode = overrides?.batchCode ?? st.batchCode ?? 'BATCH-2612-3WAY';
   const label = overrides?.label ?? st.batchLabel ?? 'Rolling T+N 3-Way Reconciliation';
   const cutoffIso = overrides?.cutoffIso ?? st.cutoffIso;
+  // Audit #1: Default to incremental active clearing pool (reconcileFullPool = false)
+  const reconcileFullPool = overrides?.reconcileFullPool ?? false;
 
   if (st.user) {
-    actions.print('Running rolling T+N 3-way reconciliation over Cloud SQL clearing pool...', 'muted');
+    actions.print(
+      `Running ${reconcileFullPool ? 'FULL-POOL' : 'INCREMENTAL'} rolling T+N 3-way reconciliation over Cloud SQL clearing pool...`,
+      'muted',
+    );
     const res = await authFetch('/api/recon/run', {
       method: 'POST',
-      body: JSON.stringify({ batchCode, label, cutoffIso, reconcileFullPool: true }),
+      body: JSON.stringify({ batchCode, label, cutoffIso, reconcileFullPool }),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -217,7 +237,7 @@ export async function persistAndReconcile(
       recon: b.result,
     }));
     actions.print(
-      `[OK] Persisted rolling batch ${b.batchCode} (${b.result.matched.length} 3-way matched, ${b.result.exceptions.length} exceptions, ${b.result.adjustments.length} adjustments, ${b.result.summary.autoClosedCarryForwardCount} prior T+N carry-forwards auto-closed).`,
+      `[OK] Persisted ${reconcileFullPool ? 'full-pool' : 'incremental'} rolling batch ${b.batchCode} (${b.result.summary.matchedCount} 3-way matched, ${b.result.summary.totalExceptionsCount} exceptions, ${b.result.adjustments.length} adjustments, ${b.result.summary.autoClosedCarryForwardCount} prior T+N carry-forwards auto-closed).`,
       'bright',
     );
     return;
@@ -270,15 +290,15 @@ function renderHelp(actions: TerminalActions, topic?: string) {
   if (topic === 'export') {
     actions.print(
       [
-        'EXPORT & BALANCED DOUBLE-ENTRY ERP COMMANDS (Auto IGST vs CGST/SGST via GSTIN)',
-        '  export tally [--stdout]                  Generate Tally Prime TallyXML vouchers (zero-sum double-entry)',
-        '  export zoho [--stdout]                   Generate Zoho Books Manual Journal CSV',
-        '  export netsuite [--stdout]               Generate NetSuite Journal Entry CSV',
-        '  export jira <order_id> [--stdout]        Generate Jira REST v3 issue JSON payload',
-        '  export slack <order_id> [--stdout]       Generate Slack Block Kit JSON payload',
-        '  export email <order_id> [--stdout]       Generate RFC-5322 gateway dispute .eml draft',
-        '  export recon --format csv|json|md        Download full 3-way reconciliation report',
-        '  export audit [--stdout]                  Export tamper-evident hash-chained audit CSV',
+        'EXPORT & BALANCED DOUBLE-ENTRY ERP COMMANDS (Per-Gateway GSTR-2B ITC + Auto IGST/CGST+SGST)',
+        '  export tally [--dry-run] [--repost] [--stdout]    Tally Prime XML (stamps erp_posted_at unless --dry-run)',
+        '  export zoho [--dry-run] [--repost] [--stdout]     Zoho Books Manual Journal CSV (per-gateway + per-bank)',
+        '  export netsuite [--dry-run] [--repost] [--stdout] NetSuite Journal Entry CSV (per-gateway + per-bank)',
+        '  export jira <order_id> [--stdout]                 Jira REST v3 issue JSON payload',
+        '  export slack <order_id> [--stdout]                Slack Block Kit JSON payload',
+        '  export email <order_id> [--stdout]                RFC-5322 gateway dispute .eml draft',
+        '  export recon --format csv|json|md [--stdout]      Uncapped full 3-way reconciliation report',
+        '  export audit [--stdout]                           Uncapped hash-chained forensic audit CSV',
       ],
       'normal',
     );
@@ -293,15 +313,15 @@ function renderHelp(actions: TerminalActions, topic?: string) {
       '  login | logout | whoami                  Sign in/out or inspect operator UID, role & storage mode',
       '  users list | users invites               List operators or pending Admin invite allowlist',
       '  users invite <email> [role]              Pre-invite internal user (Admin only)',
-      '  users revoke <email>                     Revoke pending invite (Admin only)',
+      '  users revoke <email>                     Offboard user: revoke invite, disable user & revoke tokens',
       '  users role <email> <analyst|finance_manager|admin>   Assign role (Admin only)',
       '',
-      'INGESTION, STREAMING UPLOADS & CONNECTORS (Drag-and-drop .csv / .mt940 / .sta / .xml)',
+      'INGESTION, STREAMING UPLOADS & CONNECTORS (Drag-and-drop .csv / .xlsx / .mt940 / .sta / .xml)',
       '  demo load                                Seed & run 3-day multi-gateway 3-way Indian FinTech dataset',
       '  batches list | batches load <code>       List or switch saved Cloud SQL reconciliation batches',
-      '  ingest merchant | gateway [--gw ...] [--map <name>] | bank [--auto-recon]',
+      '  ingest merchant|gateway|bank [--gw ...] [--map <name>] [--auto-recon] [--reset-duplicates] [--reset-pool]',
       '  jobs [list]                              View server ingestion job status & staging pool counts',
-      '  sync gateway <razorpay|cashfree|payu|billdesk|paytm> | sync bank <hdfc|icici|axis|sbi>',
+      '  sync gateway <razorpay|cashfree|payu|paytm> | sync bank <hdfc|icici|axis|sbi>   (Live API/SFTP)',
       '  mapping list | show <name> | create <name> --gw <gw> --kind <merchant|gateway|bank>',
       '  sample csv <merchant|bank|razorpay|cashfree|payu|billdesk|paytm> | sample hdfc | sample mt940',
       '',
@@ -310,20 +330,20 @@ function renderHelp(actions: TerminalActions, topic?: string) {
       '  rules set gst|tds|reserve-cap|tolerance|sla-window|grace-days|writeoff-threshold <num>',
       '  rules add mdr --rail <...> --network <...> --rate <pct> [--gw all] [--mode bps|flat|max_flat_bps|flat_plus_bps] [--flat <inr>] [--bearer merchant|customer] [--from YYYY-MM-DD]',
       '  rules del <rule_id>                      Delete custom MDR tier (marks active batch [STALE RULES])',
-      '  config erp [show | set --entity "..." --gstin <15-char> --bank-ledger "..." --gw-gstin razorpay=<GSTIN>]',
+      '  config erp [show | set --posting-mode clearing|direct --entity "..." --gstin <15-char> --bank-ledger "..." --bank-ledger-map acct=Ledger --gw-gstin razorpay=<GSTIN>]',
       '',
       '3-WAY ROLLING RECONCILIATION, CHARGEBACKS & LIVE SLA',
-      '  recon run | recon status                 Run rolling T+N 3-way engine or view clearing pool counts',
+      '  recon run [--full] | recon status        Run incremental rolling T+N engine (--full forces full re-eval)',
       '  summary                                  3-way cash bridge, Receivable At-Risk vs Unallocated Cash Liability',
-      '  exceptions [--page 1] [--limit 25] [--type ...] [--rail ...] [--gw ...] [--sev P0|P1|P2|P3] [--status ...] [--sla breached|due]',
+      '  exceptions [--page 1] [--limit 25] [--type ...] [--rail ...] [--gw ...] [--sev P0|P1|P2|P3] [--status ...] [--min-inr N] [--sla breached|due]',
       '  inspect <order_id | utr>                 Full 3-way paise diff OR consolidated multi-order bulk UTR view',
-      '  adjustments [--type chargeback|reserve|tds|instant_refund]   Non-sale adjustments & GST ITC',
-      '  chargebacks list | chargebacks update <case|order> --status <OPEN|EVIDENCE_SUBMITTED|WON|LOST|ACCEPTED> [--evidence "..."] [--arn "..."]',
+      '  adjustments [--type chargeback|reserve|tds|fee_adjustment|instant_refund]   Non-sale adjustments & GST ITC',
+      '  chargebacks list | chargebacks update <case|order> --status <OPEN|EVIDENCE_SUBMITTED|WON|LOST|ACCEPTED> [--evidence "..."] [--arn "..."] [--reversal-utr <UTR>]',
       '  matched [--page 1] [--limit 25] [--rail ...] [--gw ...] [--utr ...]',
       '  sla [--watch] [--page 1]                 Real-timestamp SLA countdown monitor (--watch ticks every 1s)',
       '',
       'WORKFLOW, BULK OPS, AI TRIAGE & MAKER-CHECKER GOVERNANCE',
-      '  triage <order_id> | triage --batch [--limit 5]   Authenticated rate-limited Gemini triage',
+      '  triage <order_id> | triage --batch [--limit 5]   PII-scrubbed AI triage (deterministic in local sandbox)',
       '  status <order_id> <open|investigating|escalated|resolved> [--note "..."] [--bank-utr <UTR>]',
       '  status --bulk --type <TYPE> --to <open|investigating|escalated> [--sev P2]',
       '  assign <order_id> <email>                Assign exception to an ops analyst',
@@ -501,12 +521,16 @@ export async function executeTerminalCommand(
           actions.print('Usage: users revoke <email>', 'warn');
           return;
         }
-        const res = await authFetch(`/api/users/invites/${encodeURIComponent(email)}`, {
-          method: 'DELETE',
+        const res = await authFetch('/api/users/revoke', {
+          method: 'POST',
+          body: JSON.stringify({ email }),
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Revoke failed');
-        actions.print(`[OK] Revoked invite for ${data.revoked}.`, 'bright');
+        actions.print(
+          `[OK] Offboarded ${data.revoked} (invite revoked${data.disabledUser ? ', account disabled' : ''}${data.tokensRevoked ? ', Firebase refresh tokens revoked' : ''}).`,
+          'bright',
+        );
         return;
       }
       if (sub === 'role') {
@@ -640,7 +664,7 @@ export async function executeTerminalCommand(
       const kind = args[0]?.toLowerCase();
       if (kind !== 'merchant' && kind !== 'gateway' && kind !== 'bank') {
         actions.print(
-          'Usage: ingest merchant | ingest gateway [--gw razorpay|cashfree|payu|billdesk|paytm|custom] [--map <name>] | ingest bank [--auto-recon]',
+          'Usage: ingest merchant | ingest gateway [--gw razorpay|cashfree|payu|billdesk|paytm|custom] [--map <name>] | ingest bank [--auto-recon] [--reset-duplicates] [--reset-pool]',
           'warn',
         );
         return;
@@ -648,11 +672,20 @@ export async function executeTerminalCommand(
       const gw = normalizeGateway(flagStr(flags, 'gw') ?? flagStr(flags, 'gateway') ?? 'razorpay');
       const mappingName = flagStr(flags, 'map');
       const autoRecon = flagBool(flags, 'auto-recon');
+      const resetDuplicates = flagBool(flags, 'reset-duplicates');
+      const resetPool = flagBool(flags, 'reset-pool');
       actions.print(
-        `Opening file picker for ${kind.toUpperCase()} (${kind === 'bank' ? 'CSV / MT940 / CAMT.053 XML' : 'CSV'}${kind === 'gateway' ? `, adapter=${gw}${mappingName ? `, map=${mappingName}` : ''}` : ''})... Files stage & merge without wiping other gateways.${autoRecon ? ' [--auto-recon enabled]' : ' Run `recon run` when ready.'}`,
+        `Opening file picker for ${kind.toUpperCase()} (${kind === 'bank' ? 'CSV / XLSX / MT940 / CAMT.053 XML' : 'CSV'}${kind === 'gateway' ? `, adapter=${gw}${mappingName ? `, map=${mappingName}` : ''}` : ''})... Files stage & merge without wiping other gateways.${autoRecon ? ' [--auto-recon]' : ''}${resetDuplicates ? ' [--reset-duplicates]' : ''}${resetPool ? ' [--reset-pool]' : ''}`,
         'muted',
       );
-      actions.triggerFilePicker({ sourceKind: kind, gateway: gw, mappingName, autoRecon });
+      actions.triggerFilePicker({
+        sourceKind: kind,
+        gateway: gw,
+        mappingName,
+        autoRecon,
+        resetDuplicates,
+        resetPool,
+      });
       return;
     }
 
@@ -877,16 +910,16 @@ export async function executeTerminalCommand(
           header,
           ...demo.merchantRows.map((m) =>
             [
-              m.order_id,
-              m.merchant_txn_id,
-              m.gateway,
-              m.payment_rail,
-              m.card_network,
+              csvEscapeCell(m.order_id),
+              csvEscapeCell(m.merchant_txn_id),
+              csvEscapeCell(m.gateway),
+              csvEscapeCell(m.payment_rail),
+              csvEscapeCell(m.card_network),
               (m.gross_amount_paise / 100).toFixed(2),
               (m.refund_amount_paise / 100).toFixed(2),
               (m.expected_net_paise / 100).toFixed(2),
-              m.txn_timestamp,
-              m.order_status,
+              csvEscapeCell(m.txn_timestamp),
+              csvEscapeCell(m.order_status),
             ].join(','),
           ),
         ].join('\n');
@@ -900,13 +933,13 @@ export async function executeTerminalCommand(
           header,
           ...demo.bankRows.map((b) =>
             [
-              b.bank_txn_id,
-              b.value_date,
-              b.utr_number,
+              csvEscapeCell(b.bank_txn_id),
+              csvEscapeCell(b.value_date),
+              csvEscapeCell(b.utr_number),
               (b.credit_paise / 100).toFixed(2),
               (b.debit_paise / 100).toFixed(2),
-              `"${b.narration}"`,
-              b.bank_account,
+              csvEscapeCell(b.narration),
+              csvEscapeCell(b.bank_account),
             ].join(','),
           ),
         ].join('\n');
@@ -1142,21 +1175,41 @@ export async function executeTerminalCommand(
       return;
     }
 
-    // --- Configurable ERP Chart of Accounts & GSTIN Tax Regime (Audit Item #10) ---
+    // --- Configurable ERP Chart of Accounts, Posting Mode & Multi-Bank Ledgers (Audits #16, #17, #19) ---
     if (cmd === 'config') {
       const sub = args[0]?.toLowerCase();
       if (sub !== 'erp') {
-        actions.print('Usage: config erp [show | set --entity "..." --gstin <GSTIN> --bank-ledger "..." --gw-gstin razorpay=<GSTIN>]', 'warn');
+        actions.print(
+          'Usage: config erp [show | set --posting-mode clearing|direct --entity "..." --gstin <GSTIN> --bank-ledger "..." --bank-ledger-map acct=Ledger --gw-clearing gw=Ledger --gw-gstin razorpay=<GSTIN>]',
+          'warn',
+        );
         return;
       }
       const action = args[1]?.toLowerCase() ?? 'show';
       if (action === 'set') {
         const patch: Partial<ErpConfig> = {};
+        const modeRaw = flagStr(flags, 'posting-mode')?.toLowerCase();
+        if (modeRaw) {
+          if (modeRaw === 'clearing' || modeRaw === 'clearing_receivable') {
+            patch.postingMode = 'CLEARING_RECEIVABLE' as ErpPostingMode;
+          } else if (modeRaw === 'direct' || modeRaw === 'direct_revenue') {
+            patch.postingMode = 'DIRECT_REVENUE' as ErpPostingMode;
+          } else {
+            actions.print('[ERR] Invalid --posting-mode. Use: clearing | direct', 'error');
+            return;
+          }
+        }
         if (flagStr(flags, 'entity')) patch.legalEntityName = flagStr(flags, 'entity')!;
         if (flagStr(flags, 'gstin')) patch.merchantGstin = flagStr(flags, 'gstin')!.toUpperCase();
         if (flagStr(flags, 'bank-ledger')) patch.bankLedgerName = flagStr(flags, 'bank-ledger')!;
         if (flagStr(flags, 'mdr-ledger')) patch.mdrExpenseLedger = flagStr(flags, 'mdr-ledger')!;
         if (flagStr(flags, 'sales-ledger')) patch.salesClearingLedger = flagStr(flags, 'sales-ledger')!;
+        if (flagStr(flags, 'direct-revenue-ledger')) {
+          patch.directRevenueLedger = flagStr(flags, 'direct-revenue-ledger')!;
+        }
+        if (flagStr(flags, 'cb-loss-ledger')) {
+          patch.chargebackLossLedger = flagStr(flags, 'cb-loss-ledger')!;
+        }
         const gwGstinPair = flagStr(flags, 'gw-gstin');
         if (gwGstinPair && gwGstinPair.includes('=')) {
           const [gwKey, gstinVal] = gwGstinPair.split('=');
@@ -1165,8 +1218,31 @@ export async function executeTerminalCommand(
             [gwKey.trim().toLowerCase()]: gstinVal.trim().toUpperCase(),
           };
         }
+        const gwClearPair = flagStr(flags, 'gw-clearing');
+        if (gwClearPair && gwClearPair.includes('=')) {
+          const eq = gwClearPair.indexOf('=');
+          const gwKey = gwClearPair.slice(0, eq).trim().toLowerCase();
+          const ledgerVal = gwClearPair.slice(eq + 1).trim();
+          patch.gatewayClearingLedgers = {
+            ...st.erpConfig.gatewayClearingLedgers,
+            [gwKey]: ledgerVal,
+          };
+        }
+        const bankMapPair = flagStr(flags, 'bank-ledger-map');
+        if (bankMapPair && bankMapPair.includes('=')) {
+          const eq = bankMapPair.indexOf('=');
+          const acctKey = bankMapPair.slice(0, eq).trim();
+          const ledgerVal = bankMapPair.slice(eq + 1).trim();
+          patch.bankLedgers = {
+            ...st.erpConfig.bankLedgers,
+            [acctKey]: ledgerVal,
+          };
+        }
         if (Object.keys(patch).length === 0) {
-          actions.print('Specify at least one flag: --entity, --gstin, --bank-ledger, --mdr-ledger, --gw-gstin gw=GSTIN', 'warn');
+          actions.print(
+            'Specify at least one flag: --posting-mode, --entity, --gstin, --bank-ledger, --bank-ledger-map acct=Ledger, --gw-clearing gw=Ledger, --mdr-ledger, --gw-gstin gw=GSTIN',
+            'warn',
+          );
           return;
         }
         if (st.user) {
@@ -1184,33 +1260,55 @@ export async function executeTerminalCommand(
               ...prev.erpConfig,
               ...patch,
               gatewayGstins: { ...prev.erpConfig.gatewayGstins, ...(patch.gatewayGstins ?? {}) },
+              gatewayClearingLedgers: {
+                ...prev.erpConfig.gatewayClearingLedgers,
+                ...(patch.gatewayClearingLedgers ?? {}),
+              },
+              bankLedgers: { ...prev.erpConfig.bankLedgers, ...(patch.bankLedgers ?? {}) },
             },
           }));
           appendLocalAudit(actions, 'ERP_CONFIG_UPDATED', 'erp_config', JSON.stringify(patch));
         }
-        actions.print('[OK] Updated ERP Chart of Accounts & GSTIN configuration.', 'bright');
+        actions.print('[OK] Updated ERP Chart of Accounts, Posting Mode & GSTIN configuration.', 'bright');
         return;
       }
 
       const cfg = st.erpConfig;
+      const bankEntries = Object.entries(cfg.bankLedgers ?? {});
       actions.print([
-        `=== ERP CONFIGURATION & GST TAX REGIME AUTO-DETECTION ===`,
+        `=== ERP CONFIGURATION, POSTING MODE & GST TAX REGIME AUTO-DETECTION ===`,
         `Legal Entity   : ${cfg.legalEntityName}`,
+        `Posting Mode   : ${cfg.postingMode} (${cfg.postingMode === 'CLEARING_RECEIVABLE' ? 'Accrual Books: Credits Gateway Clearing A/c' : 'Cash-Basis: Credits Direct Revenue A/c'})`,
         `Merchant GSTIN : ${cfg.merchantGstin} (State Code: ${cfg.merchantGstin.slice(0, 2)})`,
-        `Bank Ledger    : ${cfg.bankLedgerName}`,
-        `MDR / Sales    : ${cfg.mdrExpenseLedger} | ${cfg.salesClearingLedger}`,
+        `Default Bank   : ${cfg.bankLedgerName}`,
+        `MDR / Clearing : ${cfg.mdrExpenseLedger} | ${cfg.salesClearingLedger}`,
+        `Direct Revenue : ${cfg.directRevenueLedger} | Chargeback Loss: ${cfg.chargebackLossLedger}`,
         `Variance Acct  : ${cfg.roundingVarianceLedger}`,
         `GST Ledgers    : ${cfg.igstInputLedger} | ${cfg.cgstInputLedger} + ${cfg.sgstInputLedger}`,
         '',
         ...formatAsciiTable(
-          [{ header: 'GATEWAY' }, { header: 'GATEWAY GSTIN' }, { header: 'STATE' }, { header: 'AUTO TAX REGIME' }],
+          [
+            { header: 'GATEWAY' },
+            { header: 'VENDOR GSTIN (GSTR-2B)' },
+            { header: 'REGIME' },
+            { header: 'GATEWAY CLEARING LEDGER' },
+          ],
           Object.entries(cfg.gatewayGstins).map(([gw, gstin]) => [
             gw.toUpperCase(),
             gstin,
-            gstin.slice(0, 2),
             detectGstTaxRegime(cfg.merchantGstin, gstin),
+            cfg.gatewayClearingLedgers?.[gw] ?? cfg.salesClearingLedger,
           ]),
         ),
+        ...(bankEntries.length > 0
+          ? [
+              '',
+              ...formatAsciiTable(
+                [{ header: 'BANK ACCOUNT' }, { header: 'MAPPED ERP BANK LEDGER' }],
+                bankEntries.map(([acct, ledger]) => [acct, ledger]),
+              ),
+            ]
+          : []),
       ]);
       return;
     }
@@ -1230,7 +1328,7 @@ export async function executeTerminalCommand(
         actions.print('[WARN] No data staged. Run `demo load` or `ingest merchant|gateway|bank` first.', 'warn');
         return;
       }
-      await persistAndReconcile(actions);
+      await persistAndReconcile(actions, { reconcileFullPool: flagBool(flags, 'full') });
       return;
     }
 
@@ -1361,7 +1459,7 @@ export async function executeTerminalCommand(
       let total: number;
       let totalPages: number;
 
-      if (st.user && st.batchId && !minInr && !slaFilter) {
+      if (st.user && st.batchId) {
         const qs = new URLSearchParams({
           batchId: String(st.batchId),
           page: String(page),
@@ -1373,6 +1471,8 @@ export async function executeTerminalCommand(
         if (statusFilter) qs.set('status', statusFilter);
         if (sevFilter) qs.set('sev', sevFilter);
         if (assignedFilter) qs.set('assignedTo', assignedFilter);
+        if (minInr > 0) qs.set('minInr', String(minInr));
+        if (slaFilter === 'breached' || slaFilter === 'ok') qs.set('sla', slaFilter);
         const res = await authFetch(`/api/exceptions?${qs.toString()}`);
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Failed to query exceptions');
@@ -1464,6 +1564,9 @@ export async function executeTerminalCommand(
         return;
       }
 
+      let cloudException: ExceptionItem | null = null;
+      let cloudMatched: MatchedLedgerItem | null = null;
+
       if (st.user && st.batchId) {
         const res = await authFetch(
           `/api/inspect/${encodeURIComponent(target)}?batchId=${st.batchId}`,
@@ -1480,11 +1583,12 @@ export async function executeTerminalCommand(
               (s: number, g: { net_settled_paise: number }) => s + g.net_settled_paise,
               0,
             );
+            const allocPaise = Number(insp.allocatedPaise ?? 0);
             actions.print([
               `=== CONSOLIDATED BULK UTR INSPECTION : ${insp.utr} ===`,
               `Bank Credit Total : ${formatINR(totalBank)} (${insp.bankRecords.length} bank row(s))`,
               `Gateway Sum Total : ${formatINR(totalGw)} (${insp.gatewaySettlements.length} gateway row(s))`,
-              `Leg-2 Variance    : ${formatSignedINR(totalBank - totalGw)}`,
+              `Leg-2 Variance    : ${formatSignedINR(totalBank - totalGw)} | Allocated Proof: ${formatINR(allocPaise)} | Remaining Free: ${formatINR(Math.max(0, totalBank - allocPaise))}`,
               `3-Way Matched     : ${insp.matchedCount} orders${insp.matchedOrderIds.length ? ` (${insp.matchedOrderIds.slice(0, 8).join(', ')}${insp.matchedCount > 8 ? '...' : ''})` : ''}`,
               `Quarantined Exc   : ${insp.exceptions.length} exceptions`,
               '',
@@ -1516,11 +1620,17 @@ export async function executeTerminalCommand(
             ]);
             return;
           }
+          if (insp.kind === 'EXCEPTION' && insp.exception) {
+            cloudException = insp.exception as ExceptionItem;
+          } else if (insp.kind === 'MATCHED' && insp.matched) {
+            cloudMatched = insp.matched as MatchedLedgerItem;
+          }
         }
       }
 
-      // Local / multi-record UTR check first
+      // Local / multi-record UTR check when not already resolved by PostgreSQL
       const qLower = target.toLowerCase();
+      if (!cloudException && !cloudMatched) {
       const utrBankRows = st.bankRows.filter((b) => b.utr_number.toLowerCase() === qLower);
       const utrGwRows = st.gatewayRows.filter((g) => g.utr_number.toLowerCase() === qLower);
       const utrMatched = recon.matched.filter((m) => m.utr_number.toLowerCase() === qLower);
@@ -1530,42 +1640,45 @@ export async function executeTerminalCommand(
       if (utrBankRows.length > 0 || utrGwRows.length > 1 || utrMatched.length > 1) {
         const totalBank = utrBankRows.reduce((s, b) => s + b.credit_paise - b.debit_paise, 0);
         const totalGw = utrGwRows.reduce((s, g) => s + g.net_settled_paise, 0);
-        actions.print([
-          `=== CONSOLIDATED BULK UTR INSPECTION : ${target.toUpperCase()} ===`,
-          `Bank Statement Total : ${formatINR(totalBank)} (${utrBankRows.length} bank row(s))`,
-          `Gateway Net Sum      : ${formatINR(totalGw)} (${utrGwRows.length} settlement row(s))`,
-          `Leg-2 UTR Variance   : ${formatSignedINR(totalBank - totalGw)}`,
-          `3-Way Verified Orders: ${utrMatched.length} | Quarantined Exceptions: ${utrExcs.length}`,
-          '',
-          ...(utrBankRows.length > 0
-            ? [
-                '--- BANK STATEMENT ENTRIES ---',
-                ...formatAsciiTable(
-                  [{ header: 'BANK TXN ID' }, { header: 'VALUE DATE' }, { header: 'CREDIT', align: 'right' }, { header: 'NARRATION', maxWidth: 44 }],
-                  utrBankRows.map((b) => [b.bank_txn_id, b.value_date, formatINR(b.credit_paise), b.narration]),
-                ),
-                '',
-              ]
-            : []),
-          '--- GATEWAY SETTLEMENTS UNDER THIS UTR ---',
-          ...formatAsciiTable(
-            [{ header: 'SETTLEMENT ID' }, { header: 'ORDER ID' }, { header: 'TYPE' }, { header: 'GW' }, { header: 'NET SETTLED', align: 'right' }, { header: 'STATUS' }],
-            utrGwRows.slice(0, 30).map((g) => [
-              g.settlement_id,
-              g.order_id,
-              g.entry_type,
-              g.gateway.toUpperCase(),
-              formatSignedINR(g.net_settled_paise),
-              utrExcs.some((e) => e.order_id === g.order_id) ? '[QUARANTINED]' : '[VERIFIED]',
-            ]),
-          ),
-        ]);
+        actions.print(
+          [
+            `=== CONSOLIDATED BULK UTR INSPECTION : ${target.toUpperCase()} ===`,
+            `Bank Statement Total : ${formatINR(totalBank)} (${utrBankRows.length} bank row(s))`,
+            `Gateway Net Sum      : ${formatINR(totalGw)} (${utrGwRows.length} settlement row(s))`,
+            `Leg-2 UTR Variance   : ${formatSignedINR(totalBank - totalGw)}`,
+            `3-Way Verified Orders: ${utrMatched.length} | Quarantined Exceptions: ${utrExcs.length}`,
+            '',
+            ...(utrBankRows.length > 0
+              ? [
+                  '--- BANK STATEMENT ENTRIES ---',
+                  ...formatAsciiTable(
+                    [{ header: 'BANK TXN ID' }, { header: 'VALUE DATE' }, { header: 'CREDIT', align: 'right' }, { header: 'NARRATION', maxWidth: 44 }],
+                    utrBankRows.map((b) => [b.bank_txn_id, b.value_date, formatINR(b.credit_paise), b.narration]),
+                  ),
+                  '',
+                ]
+              : []),
+            '--- GATEWAY SETTLEMENTS UNDER THIS UTR ---',
+            ...formatAsciiTable(
+              [{ header: 'SETTLEMENT ID' }, { header: 'ORDER ID' }, { header: 'TYPE' }, { header: 'GW' }, { header: 'NET SETTLED', align: 'right' }, { header: 'STATUS' }],
+              utrGwRows.slice(0, 30).map((g) => [
+                g.settlement_id,
+                g.order_id,
+                g.entry_type,
+                g.gateway.toUpperCase(),
+                formatSignedINR(g.net_settled_paise),
+                utrExcs.some((e) => e.order_id === g.order_id) ? '[QUARANTINED]' : '[VERIFIED]',
+              ]),
+            ),
+          ],
+        );
         return;
       }
+      }
 
-      const exc = findExceptionByQuery(recon.exceptions, target);
+      const exc = cloudException ?? findExceptionByQuery(recon.exceptions, target);
       if (!exc) {
-        const m = recon.matched.find((x) => x.order_id.toLowerCase() === qLower);
+        const m = cloudMatched ?? recon.matched.find((x) => x.order_id.toLowerCase() === qLower);
         if (m) {
           actions.print(
             [
@@ -1786,12 +1899,13 @@ export async function executeTerminalCommand(
           | undefined;
         const evidenceRef = flagStr(flags, 'evidence');
         const arn = flagStr(flags, 'arn');
+        const reversalUtr = flagStr(flags, 'reversal-utr');
         const notes = flagStr(flags, 'note');
 
         if (st.user) {
           const res = await authFetch(`/api/chargebacks/${encodeURIComponent(key)}`, {
             method: 'PATCH',
-            body: JSON.stringify({ caseStatus, evidenceRef, arn, notes }),
+            body: JSON.stringify({ caseStatus, evidenceRef, arn, reversalUtr, notes }),
           });
           const data = await res.json();
           if (!res.ok) throw new Error(data.error || 'Chargeback update failed');
@@ -1802,7 +1916,7 @@ export async function executeTerminalCommand(
             ),
           }));
           actions.print(
-            `[OK] Chargeback ${data.chargeback.case_code} -> ${data.chargeback.case_status} (evidence=${data.chargeback.evidence_ref ?? '-'}).`,
+            `[OK] Chargeback ${data.chargeback.case_code} -> ${data.chargeback.case_status} (evidence=${data.chargeback.evidence_ref ?? '-'}${data.chargeback.reversal_utr ? `, reversalUTR=${data.chargeback.reversal_utr}` : ''}).`,
             'bright',
           );
           return;
@@ -1822,6 +1936,7 @@ export async function executeTerminalCommand(
                 case_status: caseStatus ?? c.case_status,
                 evidence_ref: evidenceRef ?? c.evidence_ref,
                 arn: arn ?? c.arn,
+                reversal_utr: reversalUtr ?? c.reversal_utr,
                 notes: notes ? `${c.notes} | ${notes}` : c.notes,
                 updated_at: new Date().toISOString(),
               };
@@ -1838,7 +1953,7 @@ export async function executeTerminalCommand(
         return;
       }
 
-      actions.print('Usage: chargebacks list [--status OPEN] | chargebacks update <case|order> --status EVIDENCE_SUBMITTED --evidence "POD-123"', 'warn');
+      actions.print('Usage: chargebacks list [--status OPEN] | chargebacks update <case|order> --status EVIDENCE_SUBMITTED --evidence "POD-123" [--reversal-utr <UTR>]', 'warn');
       return;
     }
 
@@ -1914,7 +2029,7 @@ export async function executeTerminalCommand(
       return;
     }
 
-    // --- Live SLA Monitor ---
+    // --- Live SLA Monitor (Audit #25: Direct PostgreSQL pagination when authenticated) ---
     if (cmd === 'sla') {
       if (flagBool(flags, 'watch')) {
         actions.startWatchSla();
@@ -1923,10 +2038,24 @@ export async function executeTerminalCommand(
       const page = Math.max(1, Number(flagStr(flags, 'page') ?? 1));
       const limit = Math.min(Math.max(1, Number(flagStr(flags, 'limit') ?? 25)), 100);
       const nowMs = Date.now();
-      const open = recon.exceptions.filter(
-        (e) => e.workflow_status !== 'Resolved' && e.workflow_status !== 'Written Off',
-      );
-      const slice = open.slice((page - 1) * limit, page * limit);
+      let slice: ExceptionItem[];
+      if (st.user && st.batchId) {
+        const qs = new URLSearchParams({
+          batchId: String(st.batchId),
+          page: String(page),
+          limit: String(limit),
+          status: 'Open',
+        });
+        const res = await authFetch(`/api/exceptions?${qs.toString()}`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to query SLA queue');
+        slice = data.items as ExceptionItem[];
+      } else {
+        const open = recon.exceptions.filter(
+          (e) => e.workflow_status !== 'Resolved' && e.workflow_status !== 'Written Off',
+        );
+        slice = open.slice((page - 1) * limit, page * limit);
+      }
       const lines = formatAsciiTable(
         [
           { header: 'SEV' },
@@ -1966,7 +2095,7 @@ export async function executeTerminalCommand(
       return;
     }
 
-    // --- Authenticated Rate-Limited Gemini AI Triage ---
+    // --- PII-Scrubbed Gemini AI Triage & Deterministic Local Sandbox Triage (Audits #23, #25, #26) ---
     if (cmd === 'triage') {
       if (flagBool(flags, 'batch')) {
         const limit = Math.min(Number(flagStr(flags, 'limit') ?? 3), 10);
@@ -1982,7 +2111,30 @@ export async function executeTerminalCommand(
           actions.print('No untriaged open exceptions remaining.', 'muted');
           return;
         }
-        actions.print(`Running authenticated Gemini batch triage (concurrency=2) on ${targets.length} exceptions...`, 'muted');
+        if (!st.user) {
+          actions.print(`Running deterministic local triage on ${targets.length} sandbox exceptions...`, 'muted');
+          for (const exc of targets) {
+            const triage = buildDeterministicLocalTriage(exc);
+            actions.setState((prev) => {
+              if (!prev.recon) return prev;
+              return {
+                ...prev,
+                recon: {
+                  ...prev.recon,
+                  exceptions: prev.recon.exceptions.map((e) =>
+                    e.id === exc.id ? { ...e, triage } : e,
+                  ),
+                },
+              };
+            });
+            actions.print(
+              `  [OK] ${exc.order_id} -> ${triage.severity} | Owner: ${triage.owner_team} | ${triage.ops_ticket_title}`,
+              'bright',
+            );
+          }
+          return;
+        }
+        actions.print(`Running PII-scrubbed Gemini batch triage (concurrency=2) on ${targets.length} exceptions...`, 'muted');
         const results = await requestBatchAiTriage(targets);
         for (const r of results) {
           if (r.error || !r.triage) {
@@ -2015,27 +2167,41 @@ export async function executeTerminalCommand(
         return;
       }
       const exc = findExceptionByQuery(recon.exceptions, target);
-      if (!exc) {
+      if (!exc && !st.user) {
         actions.print(`[ERR] Exception "${target}" not found.`, 'error');
         return;
       }
-      actions.print(`Calling authenticated Gemini triage (${exc.order_id})...`, 'muted');
-      const triage = await requestAiTriage(exc);
-      actions.setState((prev) => {
-        if (!prev.recon) return prev;
-        return {
-          ...prev,
-          recon: {
-            ...prev.recon,
-            exceptions: prev.recon.exceptions.map((e) =>
-              e.id === exc.id ? { ...e, triage } : e,
-            ),
-          },
-        };
-      });
+
+      let triage;
+      const displayTarget = exc?.order_id ?? target;
+      if (!st.user && exc) {
+        actions.print(`Running deterministic local triage (${exc.order_id}) [LOCAL_SANDBOX]...`, 'muted');
+        triage = buildDeterministicLocalTriage(exc);
+      } else if (exc) {
+        actions.print(`Calling PII-scrubbed Gemini triage (${exc.order_id})...`, 'muted');
+        triage = await requestAiTriage(exc);
+      } else {
+        actions.print(`Calling PII-scrubbed Gemini triage via PostgreSQL lookup (${target})...`, 'muted');
+        triage = await requestAiTriageByTarget(target, st.batchId);
+      }
+
+      if (exc) {
+        actions.setState((prev) => {
+          if (!prev.recon) return prev;
+          return {
+            ...prev,
+            recon: {
+              ...prev.recon,
+              exceptions: prev.recon.exceptions.map((e) =>
+                e.id === exc.id ? { ...e, triage } : e,
+              ),
+            },
+          };
+        });
+      }
       actions.print(
         [
-          `=== GEMINI OPERATIONAL TRIAGE : ${exc.order_id} ===`,
+          `=== OPERATIONAL TRIAGE : ${displayTarget} (${triage.model}) ===`,
           `Severity   : ${triage.severity} (SLA ${triage.sla_hours}h)`,
           `Owner Team : ${triage.owner_team}`,
           `Hypothesis : ${triage.root_cause_hypothesis}`,
@@ -2138,24 +2304,30 @@ export async function executeTerminalCommand(
       }
 
       const exc = findExceptionByQuery(recon.exceptions, target);
-      if (!exc) {
-        actions.print(`[ERR] Exception "${target}" not found.`, 'error');
-        return;
-      }
-
-      if (st.user && exc.db_id) {
-        const res = await authFetch(`/api/exceptions/${exc.db_id}/status`, {
+      if (st.user) {
+        const apiTarget = exc?.db_id ? String(exc.db_id) : target;
+        const res = await authFetch(`/api/exceptions/${encodeURIComponent(apiTarget)}/status`, {
           method: 'PATCH',
-          body: JSON.stringify({ status: nextStatus, note, linkedBankUtr: bankUtr }),
+          body: JSON.stringify({
+            status: nextStatus,
+            note,
+            linkedBankUtr: bankUtr,
+            batchId: st.batchId ?? undefined,
+          }),
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Status update failed');
         if (data.mode === 'PENDING_APPROVAL') {
           actions.print(`[MAKER-CHECKER] ${data.message}`, 'warn');
         } else {
-          actions.print(`[OK] ${exc.order_id} transitioned to ${data.status}.`, 'bright');
+          actions.print(`[OK] ${data.orderId ?? target} transitioned to ${data.status}.`, 'bright');
         }
         await refreshCloudState(actions);
+        return;
+      }
+
+      if (!exc) {
+        actions.print(`[ERR] Exception "${target}" not found.`, 'error');
         return;
       }
 
@@ -2276,20 +2448,36 @@ export async function executeTerminalCommand(
         return;
       }
       const exc = findExceptionByQuery(recon.exceptions, target);
+      if (st.user) {
+        const apiTarget = exc?.db_id ? String(exc.db_id) : target;
+        const res = await authFetch(`/api/exceptions/${encodeURIComponent(apiTarget)}/assign`, {
+          method: 'PATCH',
+          body: JSON.stringify({ assigneeEmail, batchId: st.batchId ?? undefined }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Assign failed');
+        if (exc) {
+          actions.setState((prev) => {
+            if (!prev.recon) return prev;
+            return {
+              ...prev,
+              recon: {
+                ...prev.recon,
+                exceptions: prev.recon.exceptions.map((e) =>
+                  e.id === exc.id ? { ...e, assigned_to: assigneeEmail.toLowerCase() } : e,
+                ),
+              },
+            };
+          });
+        }
+        actions.print(`[OK] Assigned ${data.orderId ?? target} -> ${assigneeEmail.toLowerCase()}.`, 'bright');
+        return;
+      }
       if (!exc) {
         actions.print(`[ERR] Exception "${target}" not found.`, 'error');
         return;
       }
-      if (st.user && exc.db_id) {
-        const res = await authFetch(`/api/exceptions/${exc.db_id}/assign`, {
-          method: 'PATCH',
-          body: JSON.stringify({ assigneeEmail }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Assign failed');
-      } else {
-        appendLocalAudit(actions, 'EXCEPTION_ASSIGNED', exc.order_id, `Assigned to ${assigneeEmail}`);
-      }
+      appendLocalAudit(actions, 'EXCEPTION_ASSIGNED', exc.order_id, `Assigned to ${assigneeEmail}`);
       actions.setState((prev) => {
         if (!prev.recon) return prev;
         return {
@@ -2306,7 +2494,7 @@ export async function executeTerminalCommand(
       return;
     }
 
-    // --- Persisted Exception Comments ---
+    // --- Persisted Exception Comments (Audit #25: Direct PostgreSQL target lookup) ---
     if (cmd === 'comment') {
       const target = args[0];
       const body = args.slice(1).join(' ').trim();
@@ -2315,30 +2503,45 @@ export async function executeTerminalCommand(
         return;
       }
       const exc = findExceptionByQuery(recon.exceptions, target);
+      if (st.user) {
+        const apiTarget = exc?.db_id ? String(exc.db_id) : target;
+        const res = await authFetch(`/api/exceptions/${encodeURIComponent(apiTarget)}/comments`, {
+          method: 'POST',
+          body: JSON.stringify({ body, batchId: st.batchId ?? undefined }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Failed to save comment');
+        const savedComment = data.comment;
+        if (exc) {
+          actions.setState((prev) => {
+            if (!prev.recon) return prev;
+            return {
+              ...prev,
+              recon: {
+                ...prev.recon,
+                exceptions: prev.recon.exceptions.map((e) =>
+                  e.id === exc.id ? { ...e, comments: [...(e.comments ?? []), savedComment] } : e,
+                ),
+              },
+            };
+          });
+        }
+        actions.print(`[OK] Comment attached to ${savedComment?.order_id ?? target}.`, 'bright');
+        return;
+      }
       if (!exc) {
         actions.print(`[ERR] Exception "${target}" not found.`, 'error');
         return;
       }
-      let savedComment = {
+      const savedComment = {
         id: Date.now(),
         order_id: exc.order_id,
-        author_email: st.user?.email ?? 'local-sandbox@tty1',
-        author_role: st.user?.role ?? ('analyst' as const),
+        author_email: 'local-sandbox@tty1',
+        author_role: 'analyst' as const,
         body,
         created_at: new Date().toISOString(),
       };
-      if (st.user && exc.db_id) {
-        const res = await authFetch(`/api/exceptions/${exc.db_id}/comments`, {
-          method: 'POST',
-          body: JSON.stringify({ body }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Failed to save comment');
-        savedComment = data.comment;
-      } else {
-        appendLocalAudit(actions, 'COMMENT_ADDED', exc.order_id, body);
-      }
-
+      appendLocalAudit(actions, 'COMMENT_ADDED', exc.order_id, body);
       actions.setState((prev) => {
         if (!prev.recon) return prev;
         return {
@@ -2355,7 +2558,7 @@ export async function executeTerminalCommand(
       return;
     }
 
-    // --- Maker-Checker Write-Off Governance ---
+    // --- Maker-Checker Write-Off Governance (Audit #25: Direct PostgreSQL target lookup) ---
     if (cmd === 'writeoff') {
       const sub = args[0]?.toLowerCase();
       const target = args[1];
@@ -2365,6 +2568,26 @@ export async function executeTerminalCommand(
         return;
       }
       const exc = findExceptionByQuery(recon.exceptions, target);
+      if (st.user) {
+        const res = await authFetch('/api/approvals/writeoff', {
+          method: 'POST',
+          body: JSON.stringify({
+            exceptionId: exc?.db_id,
+            target,
+            batchId: st.batchId ?? undefined,
+            note,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Write-off request failed');
+        actions.print(
+          `[MAKER-CHECKER] ${data.message}`,
+          data.mode === 'PENDING_APPROVAL' ? 'warn' : 'bright',
+        );
+        await refreshCloudState(actions);
+        return;
+      }
+
       if (!exc) {
         actions.print(`[ERR] Exception "${target}" not found.`, 'error');
         return;
@@ -2381,7 +2604,7 @@ export async function executeTerminalCommand(
         return;
       }
 
-      if (!st.user || !exc.db_id) {
+      if (!st.user) {
         const needsChecker = exc.exposure_paise >= st.policy.writeoffThresholdPaise;
         const nextId = st.approvals.length + 1;
         actions.setState((prev) => {
@@ -2436,18 +2659,6 @@ export async function executeTerminalCommand(
         );
         return;
       }
-
-      const res = await authFetch('/api/approvals/writeoff', {
-        method: 'POST',
-        body: JSON.stringify({ exceptionId: exc.db_id, note }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Write-off request failed');
-      actions.print(
-        `[MAKER-CHECKER] ${data.message}`,
-        data.mode === 'PENDING_APPROVAL' ? 'warn' : 'bright',
-      );
-      await refreshCloudState(actions);
       return;
     }
 
@@ -2571,12 +2782,22 @@ export async function executeTerminalCommand(
       }
 
       if (sub === 'export') {
-        const csv = buildAuditCsv(logs);
+        let csv: string;
+        if (st.user) {
+          const expRes = await authFetch('/api/export/audit');
+          if (!expRes.ok) {
+            const errData = await expRes.json().catch(() => ({}));
+            throw new Error(errData.error || 'Audit export failed');
+          }
+          csv = await expRes.text();
+        } else {
+          csv = buildAuditCsv(st.localAudit);
+        }
         if (flagBool(flags, 'stdout')) {
           actions.print(csv.split('\n'), 'normal');
         } else {
           actions.downloadFile(`${st.batchCode}_audit_log.csv`, csv, 'text/csv');
-          actions.print('[EXPORT OK] Downloaded hash-chained audit log CSV.', 'bright');
+          actions.print('[EXPORT OK] Downloaded full hash-chained forensic audit log CSV.', 'bright');
         }
         return;
       }
@@ -2611,61 +2832,95 @@ export async function executeTerminalCommand(
       return;
     }
 
-    // --- Local Balanced ERP & Ops Payload Exports ---
+    // --- Uncapped Server-Side & Local Balanced ERP & Ops Payload Exports (Audits #1, #15-#19, #22) ---
     if (cmd === 'export') {
       const kind = args[0]?.toLowerCase();
       const toStdout = flagBool(flags, 'stdout');
+      const dryRun = flagBool(flags, 'dry-run');
+      const repost = flagBool(flags, 'repost');
 
-      if (kind === 'tally') {
-        const xml = buildTallyXml(st.batchCode, recon.matched, recon.adjustments, st.erpConfig);
-        if (toStdout) {
-          actions.print(xml.split('\n'), 'normal');
+      if (kind === 'tally' || kind === 'zoho' || kind === 'netsuite') {
+        const ext = kind === 'tally' ? 'xml' : 'csv';
+        const mime = kind === 'tally' ? 'application/xml' : 'text/csv';
+        let content: string;
+        let summarySuffix = '';
+
+        if (st.user && st.batchId) {
+          const qs = new URLSearchParams({
+            batchId: String(st.batchId),
+            dryRun: String(dryRun),
+            repost: String(repost),
+          });
+          const res = await authFetch(`/api/export/erp/${kind}?${qs.toString()}`);
+          if (!res.ok) {
+            const errData = await res.json().catch(() => ({}));
+            throw new Error(errData.error || `ERP ${kind} export failed (HTTP ${res.status})`);
+          }
+          content = await res.text();
+          const expRef = res.headers.get('X-ReconOps-Export-Ref') ?? st.batchCode;
+          const mCount = res.headers.get('X-ReconOps-Matched-Count') ?? '?';
+          const aCount = res.headers.get('X-ReconOps-Adj-Count') ?? '?';
+          summarySuffix = ` | Ref=${expRef} | Matched=${mCount}, Adj=${aCount} | ${dryRun ? 'DRY-RUN (not stamped)' : repost ? 'REPOST' : 'STAMPED erp_posted_at'}`;
         } else {
-          actions.downloadFile(`${st.batchCode}_tally_vouchers.xml`, xml, 'application/xml');
-          actions.print(
-            `[EXPORT OK] Downloaded ${st.batchCode}_tally_vouchers.xml (Balanced Tally Prime XML with auto IGST/CGST+SGST via GSTIN ${st.erpConfig.merchantGstin}).`,
-            'bright',
-          );
+          content =
+            kind === 'tally'
+              ? buildTallyXml(st.batchCode, recon.matched, recon.adjustments, st.erpConfig)
+              : kind === 'zoho'
+                ? buildZohoBooksCsv(st.batchCode, recon.matched, recon.adjustments, st.erpConfig)
+                : buildNetSuiteCsv(st.batchCode, recon.matched, recon.adjustments, st.erpConfig);
+          summarySuffix = ` | Mode=${st.erpConfig.postingMode}, GSTIN=${st.erpConfig.merchantGstin}`;
+        }
+
+        if (toStdout) {
+          actions.print(content.split('\n'), 'normal');
+          if (summarySuffix) actions.print(`[EXPORT OK]${summarySuffix}`, 'muted');
+        } else {
+          const fname = `${st.batchCode}_${kind}_journal.${ext}`;
+          actions.downloadFile(fname, content, mime);
+          actions.print(`[EXPORT OK] Downloaded ${fname}${summarySuffix}`, 'bright');
         }
         return;
       }
-      if (kind === 'zoho') {
-        const csv = buildZohoBooksCsv(st.batchCode, recon.matched, recon.adjustments, st.erpConfig);
-        if (toStdout) {
-          actions.print(csv.split('\n'), 'normal');
-        } else {
-          actions.downloadFile(`${st.batchCode}_zoho_books_journal.csv`, csv, 'text/csv');
-          actions.print(`[EXPORT OK] Downloaded ${st.batchCode}_zoho_books_journal.csv (Balanced Zoho Books Journal).`, 'bright');
-        }
-        return;
-      }
-      if (kind === 'netsuite') {
-        const csv = buildNetSuiteCsv(st.batchCode, recon.matched, recon.adjustments, st.erpConfig);
-        if (toStdout) {
-          actions.print(csv.split('\n'), 'normal');
-        } else {
-          actions.downloadFile(`${st.batchCode}_netsuite_journal.csv`, csv, 'text/csv');
-          actions.print(`[EXPORT OK] Downloaded ${st.batchCode}_netsuite_journal.csv (Balanced NetSuite JE).`, 'bright');
-        }
-        return;
-      }
+
       if (kind === 'audit') {
-        const csv = buildAuditCsv(st.localAudit);
+        let csv: string;
+        if (st.user) {
+          const res = await authFetch('/api/export/audit');
+          if (!res.ok) {
+            const errData = await res.json().catch(() => ({}));
+            throw new Error(errData.error || 'Audit export failed');
+          }
+          csv = await res.text();
+        } else {
+          csv = buildAuditCsv(st.localAudit);
+        }
         if (toStdout) {
           actions.print(csv.split('\n'), 'normal');
         } else {
           actions.downloadFile(`${st.batchCode}_audit_log.csv`, csv, 'text/csv');
-          actions.print('[EXPORT OK] Downloaded audit log CSV.', 'bright');
+          actions.print('[EXPORT OK] Downloaded full forensic audit log CSV.', 'bright');
         }
         return;
       }
+
       if (kind === 'jira' || kind === 'slack' || kind === 'email') {
         const target = args[1];
         if (!target) {
           actions.print(`Usage: export ${kind} <order_id> [--stdout]`, 'warn');
           return;
         }
-        const exc = findExceptionByQuery(recon.exceptions, target);
+        let exc = findExceptionByQuery(recon.exceptions, target);
+        if (!exc && st.user && st.batchId) {
+          const res = await authFetch(
+            `/api/inspect/${encodeURIComponent(target)}?batchId=${st.batchId}`,
+          );
+          if (res.ok) {
+            const data = await res.json();
+            if (data.inspection?.kind === 'EXCEPTION' && data.inspection.exception) {
+              exc = data.inspection.exception as ExceptionItem;
+            }
+          }
+        }
         if (!exc) {
           actions.print(`[ERR] Exception "${target}" not found.`, 'error');
           return;
@@ -2686,10 +2941,21 @@ export async function executeTerminalCommand(
         }
         return;
       }
+
       if (kind === 'recon') {
         const fmtRaw = (flagStr(flags, 'format') ?? 'csv').toLowerCase();
         const fmt: 'csv' | 'json' | 'md' = fmtRaw === 'json' || fmtRaw === 'md' ? fmtRaw : 'csv';
-        const out = buildReconReportExport(st.batchCode, recon, fmt);
+        let out: string;
+        if (st.user && st.batchId) {
+          const res = await authFetch(`/api/export/recon/${fmt}?batchId=${st.batchId}`);
+          if (!res.ok) {
+            const errData = await res.json().catch(() => ({}));
+            throw new Error(errData.error || 'Recon report export failed');
+          }
+          out = await res.text();
+        } else {
+          out = buildReconReportExport(st.batchCode, recon, fmt);
+        }
         if (toStdout) {
           actions.print(out.split('\n'), 'normal');
         } else {
@@ -2698,7 +2964,7 @@ export async function executeTerminalCommand(
             out,
             fmt === 'json' ? 'application/json' : fmt === 'md' ? 'text/markdown' : 'text/csv',
           );
-          actions.print(`[EXPORT OK] Downloaded ${st.batchCode}_recon_report.${fmt}`, 'bright');
+          actions.print(`[EXPORT OK] Downloaded uncapped ${st.batchCode}_recon_report.${fmt}`, 'bright');
         }
         return;
       }

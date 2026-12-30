@@ -68,6 +68,8 @@ export interface IngestRequest {
   gateway: GatewayProvider;
   mappingName?: string;
   autoRecon?: boolean;
+  resetDuplicates?: boolean;
+  resetPool?: boolean;
 }
 
 export interface TerminalActions {

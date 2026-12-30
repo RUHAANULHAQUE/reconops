@@ -54,7 +54,12 @@ function buildInitialSession(): TerminalSessionState {
     cutoffIso: demo.cutoffIso,
     rulesStale: false,
     policy: { ...DEFAULT_POLICY_SETTINGS },
-    erpConfig: { ...DEFAULT_ERP_CONFIG, gatewayGstins: { ...DEFAULT_ERP_CONFIG.gatewayGstins } },
+    erpConfig: {
+      ...DEFAULT_ERP_CONFIG,
+      gatewayGstins: { ...DEFAULT_ERP_CONFIG.gatewayGstins },
+      gatewayClearingLedgers: { ...DEFAULT_ERP_CONFIG.gatewayClearingLedgers },
+      bankLedgers: { ...DEFAULT_ERP_CONFIG.bankLedgers },
+    },
     rules: [...DEFAULT_MDR_RULES],
     mappings: [],
     merchantRows: demo.merchantRows,
@@ -134,7 +139,7 @@ function getBootBanner(state: TerminalSessionState): TerminalLine[] {
       tone: 'muted',
     },
     {
-      text: 'File Drop    : Drag-and-drop .csv, .mt940, .sta, or .xml (CAMT.053) anywhere — multi-gateway files merge cleanly; run `recon run` when staged.',
+      text: 'File Drop    : Drag-and-drop .csv, .xlsx (Bank Excel), .mt940, .sta, or .xml (CAMT.053) anywhere — multi-gateway files merge cleanly; run `recon run` when staged.',
       tone: 'muted',
     },
     { text: '', tone: 'normal' },
@@ -321,13 +326,17 @@ export default function App() {
           });
           if (explicitReq?.gateway) qs.set('gateway', explicitReq.gateway);
           if (explicitReq?.mappingName) qs.set('mappingName', explicitReq.mappingName);
+          if (explicitReq?.resetDuplicates) qs.set('resetDuplicates', 'true');
+          if (explicitReq?.resetPool) qs.set('resetPool', 'true');
 
           const lower = file.name.toLowerCase();
-          const contentType = lower.endsWith('.xml')
-            ? 'application/xml'
-            : lower.endsWith('.mt940') || lower.endsWith('.sta')
-              ? 'text/plain'
-              : 'text/csv';
+          const contentType = lower.endsWith('.xlsx')
+            ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+            : lower.endsWith('.xml')
+              ? 'application/xml'
+              : lower.endsWith('.mt940') || lower.endsWith('.sta')
+                ? 'text/plain'
+                : 'text/csv';
 
           print(`[UPLOAD] Streaming "${file.name}" (${(file.size / 1024).toFixed(1)} KB) to Cloud SQL ingestion worker...`, 'muted');
           const res = await authFetch(`/api/ingest/upload?${qs.toString()}`, {
@@ -377,8 +386,15 @@ export default function App() {
       }
 
       // Local sandbox mode: parse CSV / MT940 / CAMT.053 & merge-stage without wiping other gateways or firing 3 redundant recons
-      const text = await file.text();
       const lower = file.name.toLowerCase();
+      if (lower.endsWith('.xlsx')) {
+        print(
+          '[WARN] Binary .xlsx bank workbooks are parsed server-side with zero-CVE OOXML streaming. Run `login` first, then drop or `ingest bank` your .xlsx file.',
+          'warn',
+        );
+        return;
+      }
+      const text = await file.text();
       const isMt940 =
         lower.endsWith('.mt940') ||
         lower.endsWith('.sta') ||
@@ -514,11 +530,11 @@ export default function App() {
     e.preventDefault();
     setDragging(false);
     const files = Array.from(e.dataTransfer.files).filter((f) =>
-      /\.(csv|mt940|sta|xml)$/i.test(f.name),
+      /\.(csv|xlsx|mt940|sta|xml)$/i.test(f.name),
     );
     if (files.length === 0) {
       print(
-        '[WARN] Drop one or more .csv, .mt940, .sta, or .xml (CAMT.053) files.',
+        '[WARN] Drop one or more .csv, .xlsx, .mt940, .sta, or .xml (CAMT.053) files.',
         'warn',
       );
       return;
@@ -754,7 +770,7 @@ export default function App() {
       <input
         ref={fileInputRef}
         type="file"
-        accept=".csv,.mt940,.sta,.xml,text/csv,text/plain,application/xml"
+        accept=".csv,.xlsx,.mt940,.sta,.xml,text/csv,text/plain,application/xml,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         className="hidden"
         onChange={handleFileInputChange}
         aria-label="Upload reconciliation statement file"
@@ -765,7 +781,7 @@ export default function App() {
           <pre className="text-sm text-[#a6ffbe] text-center leading-6">
 {`+---------------------------------------------------------------------------+
 |  DROP STATEMENT FILE ONTO RECONOPS TTY                                    |
-|  Supports .csv, SWIFT .mt940/.sta, and ISO 20022 CAMT.053 .xml            |
+|  Supports .csv, Bank .xlsx, SWIFT .mt940/.sta, & ISO 20022 CAMT.053 .xml  |
 |  Multi-gateway uploads merge cleanly into rolling pool — run \`recon run\`  |
 +---------------------------------------------------------------------------+`}
           </pre>
