@@ -1,0 +1,16 @@
+[package]
+name = "reconops-lua"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mlua.workspace = true
+parking_lot.workspace = true
+reconops-core.workspace = true
+reconops-crypto.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

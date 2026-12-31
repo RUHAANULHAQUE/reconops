@@ -1,0 +1,54 @@
+[package]
+name = "reconops-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "reconopsd"
+path = "src/main.rs"
+
+[features]
+default = ["olap-polars", "grpc", "brokers", "sftp"]
+olap-polars = ["reconops-olap/olap-polars", "reconops-sinks/olap-polars"]
+grpc = ["dep:tonic", "dep:tonic-prost", "dep:prost"]
+brokers = ["reconops-sinks/brokers", "dep:rskafka", "dep:async-nats", "dep:redis"]
+sftp = ["dep:russh", "dep:russh-sftp"]
+
+[dependencies]
+anyhow.workspace = true
+async-nats = { workspace = true, optional = true }
+axum.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+ed25519-dalek.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+notify.workspace = true
+parking_lot.workspace = true
+prost = { workspace = true, optional = true }
+reconops-core.workspace = true
+reconops-crypto.workspace = true
+reconops-lua.workspace = true
+reconops-olap = { workspace = true, default-features = false }
+reconops-sinks = { workspace = true, default-features = false }
+redis = { workspace = true, optional = true }
+rskafka = { workspace = true, optional = true }
+russh = { workspace = true, optional = true }
+russh-sftp = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tonic = { workspace = true, optional = true }
+tonic-prost = { workspace = true, optional = true }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[build-dependencies]
+protox.workspace = true
+tonic-prost-build.workspace = true

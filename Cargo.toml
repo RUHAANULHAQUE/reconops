@@ -1,0 +1,101 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/reconops-crypto",
+    "crates/reconops-core",
+    "crates/reconops-parsers",
+    "crates/reconops-lua",
+    "crates/reconops-olap",
+    "crates/reconops-sinks",
+    "crates/reconops-server",
+    "crates/reconops-cli",
+]
+
+[workspace.package]
+version = "2.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT OR Apache-2.0"
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[workspace.dependencies]
+# Internal workspace crates
+reconops-crypto = { path = "crates/reconops-crypto" }
+reconops-core = { path = "crates/reconops-core" }
+reconops-parsers = { path = "crates/reconops-parsers" }
+reconops-lua = { path = "crates/reconops-lua" }
+reconops-olap = { path = "crates/reconops-olap" }
+reconops-sinks = { path = "crates/reconops-sinks" }
+
+# Cryptography, hashing, key hygiene
+aes-gcm = "0.11.1"
+argon2 = "0.6.0"
+blake3 = "1.8.9"
+ed25519-dalek = { version = "3.0.0", features = ["fast", "zeroize", "rand_core"] }
+hex = "0.4.3"
+hkdf = "0.13.0"
+hmac = "0.13.0"
+rand = "0.10.5"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+zeroize = { version = "1.9.2", features = ["derive"] }
+
+# Core data types, serialization & utilities
+anyhow = "1.0.105"
+base64 = "0.23.1"
+bytes = "1.11.0"
+chrono = { version = "0.4.46", features = ["serde"] }
+flate2 = { version = "1.2.0", default-features = false, features = ["rust_backend"] }
+parking_lot = "0.13.0"
+regex = "1.13.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.158"
+thiserror = "2.0.28"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
+uuid = { version = "1.30.1", features = ["v4", "v7", "serde"] }
+
+# Sandboxed Lua 5.4 (sole intentional C99 compilation unit)
+mlua = { version = "0.12.3", features = ["lua54", "vendored", "send", "serialize"] }
+
+# Columnar OLAP & SQL AST guarding
+polars = { version = "0.55.2", default-features = false, features = ["lazy", "parquet", "ipc", "csv", "dtype-i128", "dtype-decimal", "strings", "temporal", "sql"] }
+polars-sql = { version = "0.55.2", default-features = false, features = ["dtype-decimal", "parquet", "ipc"] }
+sqlparser = "0.64.0"
+
+# Async, networking, HTTP, gRPC, PostgreSQL, TLS (ring-based, zero OpenSSL / aws-lc-sys)
+axum = { version = "0.8.9", features = ["macros"] }
+futures-util = "0.3.32"
+prost = "0.14.6"
+protox = "0.10.0"
+reqwest = { version = "0.13.6", default-features = false, features = ["rustls-no-provider", "json", "http2", "charset"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "uuid", "chrono", "json", "migrate"] }
+tokio = { version = "1.55.1", features = ["full"] }
+tokio-postgres = { version = "0.7.19", features = ["with-uuid-1", "with-chrono-0_4", "with-serde_json-1"] }
+tonic = { version = "0.14.11", default-features = false, features = ["router", "transport", "codegen", "tls-ring"] }
+tonic-prost = "0.14.11"
+tonic-prost-build = "0.14.11"
+
+# Pure-Rust brokers, SFTP, email, file watching
+async-nats = { version = "0.53.0", default-features = false, features = ["ring", "jetstream", "service", "nkeys", "crypto"] }
+lettre = { version = "0.11.27", default-features = false, features = ["smtp-transport", "builder", "tokio1", "tokio1-rustls-tls"] }
+notify = "9.0.1"
+redis = { version = "1.8.6", default-features = false, features = ["streams", "tokio-comp", "tokio-rustls-comp"] }
+rskafka = { version = "0.6.0", default-features = false, features = ["compression-gzip", "compression-snappy", "transport-tls"] }
+russh = { version = "0.67.1", default-features = false, features = ["flate2", "ring", "cipher-aes-gcm", "cipher-aes-ctr", "kex-ecdh", "key-ecdsa", "key-rsa"] }
+russh-sftp = "4.0.0"
+
+# CLI, TUI & Linux process hardening
+clap = { version = "4.6.10", features = ["derive", "env"] }
+crossterm = "0.29.0"
+libc = "0.2.192"
+ratatui = "0.30.2"

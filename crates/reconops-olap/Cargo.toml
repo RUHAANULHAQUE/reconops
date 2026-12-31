@@ -1,0 +1,22 @@
+[package]
+name = "reconops-olap"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["olap-polars"]
+olap-polars = ["dep:polars", "dep:polars-sql"]
+
+[dependencies]
+chrono.workspace = true
+polars = { workspace = true, optional = true }
+polars-sql = { workspace = true, optional = true }
+reconops-core.workspace = true
+reconops-crypto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlparser.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

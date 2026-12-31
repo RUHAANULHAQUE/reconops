@@ -1,0 +1,68 @@
+syntax = "proto3";
+
+package reconops.v2;
+
+service ReconOpsEngine {
+  rpc Health (HealthRequest) returns (HealthResponse);
+  rpc IngestBatch (IngestBatchRequest) returns (IngestBatchResponse);
+  rpc QueryOlap (OlapSqlRequest) returns (OlapSqlResponse);
+  rpc VerifyAudit (VerifyAuditRequest) returns (VerifyAuditResponse);
+}
+
+message HealthRequest {}
+
+message HealthResponse {
+  string status = 1;
+  string version = 2;
+  string telemetry_trust = 3;
+}
+
+message GatewaySettlementProto {
+  string id = 1;
+  string gateway = 2;
+  string order_id = 3;
+  string pg_payment_id = 4;
+  string utr_number = 5;
+  string entry_kind = 6;
+  string payment_rail = 7;
+  string currency = 8;
+  string gross_minor_i128 = 9;
+  string fee_minor_i128 = 10;
+  string tax_minor_i128 = 11;
+  string tds_minor_i128 = 12;
+  string net_minor_i128 = 13;
+  string settled_date = 14;
+}
+
+message IngestBatchRequest {
+  string source_name = 1;
+  repeated GatewaySettlementProto settlements = 2;
+}
+
+message IngestBatchResponse {
+  uint64 ingested_count = 1;
+  uint64 dlq_count = 2;
+  string lineage_node_id = 3;
+}
+
+message OlapSqlRequest {
+  string sql = 1;
+}
+
+message OlapSqlResponse {
+  repeated string columns = 1;
+  repeated string rows_json = 2;
+  uint64 post_rls_rows_scanned = 3;
+  uint64 quota_rows_read_cost = 4;
+}
+
+message VerifyAuditRequest {
+  uint64 limit = 1;
+}
+
+message VerifyAuditResponse {
+  bool chain_valid = 1;
+  uint64 checked_records = 2;
+  string tip_hash = 3;
+  uint64 verified_checkpoints = 4;
+}

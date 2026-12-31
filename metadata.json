@@ -1,6 +1,0 @@
-{
-  "name": "ReconOps — Payment Reconciliation & Exception Triage Workbench",
-  "description": "Institutional Indian payment reconciliation and exception triage workbench with deterministic integer-paise matching, configurable MDR/GST rules, and structured Gemini operational triage.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
