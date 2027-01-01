@@ -2,13 +2,19 @@
 //! `polars_sql::SQLContext`, upstream Category Blocker enforcement, `post_rls_rows_scanned`
 //! quota metering, and Snappy Parquet / Arrow IPC codecs).
 
+#[cfg(feature = "olap-polars")]
 use crate::blocker::{
     apply_blocker_to_bank_statements, apply_blocker_to_orders, apply_blocker_to_settlements,
     is_column_dropped,
 };
-use crate::sql_guard::{SqlGuardError, validate_readonly_sql};
+use crate::sql_guard::SqlGuardError;
+#[cfg(feature = "olap-polars")]
+use crate::sql_guard::validate_readonly_sql;
+#[cfg(feature = "olap-polars")]
 use chrono::NaiveDate;
-use reconops_core::{BankStatement, CategoryBlockerPolicy, GatewaySettlement, MerchantOrder};
+#[cfg(feature = "olap-polars")]
+use reconops_core::CategoryBlockerPolicy;
+use reconops_core::{BankStatement, GatewaySettlement, MerchantOrder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -67,7 +73,7 @@ pub mod polars_impl {
                 "payment_rail".into(),
                 orders
                     .iter()
-                    .map(|o| format!("{:?}", o.payment_rail))
+                    .map(|o| o.payment_rail.as_str())
                     .collect::<Vec<_>>(),
             ),
             Column::new(
@@ -144,7 +150,7 @@ pub mod polars_impl {
                 "entry_kind".into(),
                 entries
                     .iter()
-                    .map(|e| format!("{:?}", e.entry_kind))
+                    .map(|e| e.entry_kind.as_str())
                     .collect::<Vec<_>>(),
             ),
             Column::new(
@@ -231,7 +237,7 @@ pub mod polars_impl {
                 "direction".into(),
                 stmts
                     .iter()
-                    .map(|b| format!("{:?}", b.direction))
+                    .map(|b| b.direction.as_str())
                     .collect::<Vec<_>>(),
             ),
             Column::new(
@@ -297,12 +303,25 @@ pub mod polars_impl {
         dataset: &OlapDataset<'_>,
     ) -> Result<OlapQueryResult, OlapError> {
         let allowed = &["orders", "pg_settlements", "bank_statements"];
-        validate_readonly_sql(sql, allowed)?;
+        let referenced = validate_readonly_sql(sql, allowed)?;
 
         // Upstream Category Data Blocker enforcement BEFORE Polars SQL sees any row or column!
-        let filtered_orders = apply_blocker_to_orders(policy, today, dataset.orders);
-        let filtered_pg = apply_blocker_to_settlements(policy, today, dataset.pg_settlements);
-        let filtered_bank = apply_blocker_to_bank_statements(policy, today, dataset.bank_statements);
+        // Only filter and meter base tables actually referenced by the query.
+        let filtered_orders = if referenced.contains("orders") {
+            apply_blocker_to_orders(policy, today, dataset.orders)
+        } else {
+            Vec::new()
+        };
+        let filtered_pg = if referenced.contains("pg_settlements") {
+            apply_blocker_to_settlements(policy, today, dataset.pg_settlements)
+        } else {
+            Vec::new()
+        };
+        let filtered_bank = if referenced.contains("bank_statements") {
+            apply_blocker_to_bank_statements(policy, today, dataset.bank_statements)
+        } else {
+            Vec::new()
+        };
 
         let post_rls_rows_scanned =
             (filtered_orders.len() + filtered_pg.len() + filtered_bank.len()) as u64;

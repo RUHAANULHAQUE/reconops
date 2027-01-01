@@ -135,11 +135,13 @@ pub fn default_credentials_path() -> Option<PathBuf> {
 
 /// Resolves an API key securely from (in priority order):
 /// 1. `RECONOPS_API_KEY_FD` file descriptor
-/// 2. Explicit `--credentials-file` (`0600` verified)
-/// 3. Harvested `RECONOPS_API_KEY` env (already cleared from env)
-/// 4. Default `~/.config/reconops/credentials` (`0600` verified if present)
+/// 2. Explicit `--credentials-stdin` (read once from stdin into `Zeroizing<String>`)
+/// 3. Explicit `--credentials-file` (`0600` verified)
+/// 4. Harvested `RECONOPS_API_KEY` env (already cleared from env)
+/// 5. Default `~/.config/reconops/credentials` (`0600` verified if present)
 pub fn resolve_api_key(
     credentials_file: Option<&Path>,
+    read_stdin: bool,
     harvested_env: Option<Zeroizing<String>>,
 ) -> Result<Zeroizing<String>, SecurityError> {
     if let Ok(fd_str) = std::env::var("RECONOPS_API_KEY_FD")
@@ -154,6 +156,21 @@ pub fn resolve_api_key(
         if !t.is_empty() {
             return Ok(Zeroizing::new(t));
         }
+    }
+
+    if read_stdin {
+        let mut buf = Zeroizing::new(String::new());
+        std::io::stdin().read_to_string(&mut buf)?;
+        let line = buf
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(|l| l.strip_prefix("RECONOPS_API_KEY=").unwrap_or(l).trim().trim_matches('"'))
+            .unwrap_or("");
+        if line.is_empty() {
+            return Err(SecurityError::MissingApiKey);
+        }
+        return Ok(Zeroizing::new(line.to_string()));
     }
 
     if let Some(path) = credentials_file {

@@ -593,7 +593,11 @@ async fn live_unix_so_peercred_and_tcp_http_end_to_end() {
     let client = reconops_sinks::build_http_client().unwrap();
     let base = format!("http://{addr}");
 
-    // Ingest 2 settlements via HTTP -> binary COPY -> UPSERT
+    // Ingest 3 settlements via HTTP -> binary COPY -> UPSERT (including multi-word CreditCard + ChargebackDebit)
+    let mut cb_entry = make_settlement(org, "e2e-3", GatewayId::Payu, "PAYUUTR260003", -5_000, -5_000);
+    cb_entry.entry_kind = SettlementEntryKind::ChargebackDebit;
+    cb_entry.payment_rail = PaymentRail::CreditCard;
+
     let ingest_resp = client
         .post(format!("{base}/v2/ingest/settlements"))
         .header("Authorization", format!("Bearer {admin_key}"))
@@ -602,6 +606,7 @@ async fn live_unix_so_peercred_and_tcp_http_end_to_end() {
             "entries": [
                 make_settlement(org, "e2e-1", GatewayId::Phonepe, "PPEUTR260001", 150_000, 150_000),
                 make_settlement(org, "e2e-2", GatewayId::Razorpay, "RZPUTR260002", 200_000, 195_000),
+                cb_entry,
             ]
         }))
         .send()
@@ -622,11 +627,26 @@ async fn live_unix_so_peercred_and_tcp_http_end_to_end() {
         .json()
         .await
         .unwrap();
-    assert_eq!(olap_resp["rows"][0][0], "345000");
-    assert_eq!(olap_resp["post_rls_rows_scanned"], 2);
+    assert_eq!(olap_resp["rows"][0][0], "340000");
+    assert_eq!(olap_resp["post_rls_rows_scanned"], 3);
 
-    // Admin saves encrypted Lua script
-    let script_resp = client
+    // Verify canonical SCREAMING_SNAKE_CASE multi-word enum round-tripped cleanly through Postgres -> Polars
+    let enum_resp: serde_json::Value = client
+        .post(format!("{base}/v2/olap/sql"))
+        .header("Authorization", format!("Bearer {admin_key}"))
+        .json(&serde_json::json!({
+            "sql": "SELECT entry_kind FROM pg_settlements WHERE id = 'e2e-3'"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(enum_resp["rows"][0][0], "CHARGEBACK_DEBIT");
+
+    // Admin saves encrypted Lua script rev 1, then updates same slug to rev 2 and decrypts via GET!
+    let script_v1: serde_json::Value = client
         .post(format!("{base}/v2/admin/scripts"))
         .header("Authorization", format!("Bearer {admin_key}"))
         .json(&serde_json::json!({
@@ -636,8 +656,54 @@ async fn live_unix_so_peercred_and_tcp_http_end_to_end() {
         }))
         .send()
         .await
+        .unwrap()
+        .json()
+        .await
         .unwrap();
-    assert_eq!(script_resp.status(), 200);
+    assert_eq!(script_v1["script_revision"], 1);
+
+    let updated_src = "function compute_fee(tx, ctx) return { net_minor = tx.gross_minor, rev = 2 } end";
+    let script_v2: serde_json::Value = client
+        .post(format!("{base}/v2/admin/scripts"))
+        .header("Authorization", format!("Bearer {admin_key}"))
+        .json(&serde_json::json!({
+            "slug": "custom_phonepe_fee",
+            "script_kind": "FEE_RULE",
+            "source": updated_src
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(script_v2["script_id"], script_v1["script_id"]);
+    assert_eq!(script_v2["script_revision"], 2);
+
+    let decrypted_resp = client
+        .get(format!("{base}/v2/admin/scripts/custom_phonepe_fee"))
+        .header("Authorization", format!("Bearer {admin_key}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(decrypted_resp.status(), 200);
+    let decrypted_json: serde_json::Value = decrypted_resp.json().await.unwrap();
+    assert_eq!(decrypted_json["script_revision"], 2);
+    assert_eq!(decrypted_json["source"], updated_src);
+
+    // Admin lists org API keys and 4D quota overview
+    let keys_resp = client
+        .get(format!("{base}/v2/admin/keys"))
+        .header("Authorization", format!("Bearer {admin_key}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(keys_resp.status(), 200);
+    let keys_json: serde_json::Value = keys_resp.json().await.unwrap();
+    let keys_arr = keys_json["keys"].as_array().expect("keys array");
+    assert_eq!(keys_arr.len(), 1);
+    assert_eq!(keys_arr[0]["requests_limit"], 500);
+    assert_eq!(keys_arr[0]["rows_read_limit"], 50_000);
 
     // Mint Ed25519 Merkle checkpoint & verify entire audit chain
     let ck_resp = client

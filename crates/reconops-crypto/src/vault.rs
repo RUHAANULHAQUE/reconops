@@ -200,7 +200,7 @@ impl MasterKeyRing {
 
         let cipher = Aes256Gcm::new((&*dek).into());
         let nonce = Nonce::from(blob.nonce);
-        let mut pt_bytes = cipher
+        let pt_bytes = cipher
             .decrypt(
                 &nonce,
                 Payload {
@@ -210,13 +210,11 @@ impl MasterKeyRing {
             )
             .map_err(|_| VaultError::DecryptFailed)?;
 
-        match String::from_utf8(pt_bytes.clone()) {
-            Ok(s) => {
-                pt_bytes.zeroize();
-                Ok(Zeroizing::new(s))
-            }
-            Err(_) => {
-                pt_bytes.zeroize();
+        match String::from_utf8(pt_bytes) {
+            Ok(s) => Ok(Zeroizing::new(s)),
+            Err(err) => {
+                let mut bytes = err.into_bytes();
+                bytes.zeroize();
                 Err(VaultError::InvalidUtf8)
             }
         }

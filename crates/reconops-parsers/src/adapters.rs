@@ -501,7 +501,7 @@ pub fn parse_gateway_settlement_table(
                 pg_payment_id.as_deref().unwrap_or(""),
                 order_id.as_deref().unwrap_or(""),
                 utr_number.as_deref().unwrap_or(""),
-                &format!("{entry_kind:?}"),
+                entry_kind.as_str(),
                 &settled_date.to_string(),
                 &gross_amount.minor.to_string(),
                 &net_amount.minor.to_string(),

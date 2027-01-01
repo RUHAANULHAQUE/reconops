@@ -178,15 +178,41 @@ pub enum PaymentRail {
 }
 
 impl PaymentRail {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Upi => "UPI",
+            Self::UpiAutopay => "UPI_AUTOPAY",
+            Self::RupayDebit => "RUPAY_DEBIT",
+            Self::DebitCard => "DEBIT_CARD",
+            Self::CreditCard => "CREDIT_CARD",
+            Self::CorporateCard => "CORPORATE_CARD",
+            Self::InternationalCard => "INTERNATIONAL_CARD",
+            Self::Netbanking => "NETBANKING",
+            Self::Wallet => "WALLET",
+            Self::Emi => "EMI",
+            Self::Bnpl => "BNPL",
+            Self::Imps => "IMPS",
+            Self::Neft => "NEFT",
+            Self::Rtgs => "RTGS",
+            Self::Nach => "NACH",
+            Self::Cod => "COD",
+            Self::Unknown => "UNKNOWN",
+        }
+    }
+
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_uppercase().replace(['-', ' '], "_").as_str() {
             "UPI" | "UPI_INTENT" | "UPI_COLLECT" | "QR" => Self::Upi,
-            "UPI_AUTOPAY" | "AUTOPAY" => Self::UpiAutopay,
-            "RUPAY" | "RUPAY_DEBIT" | "RUPAY_DC" => Self::RupayDebit,
-            "DEBIT" | "DEBIT_CARD" | "DC" => Self::DebitCard,
-            "CREDIT" | "CREDIT_CARD" | "CC" | "CARD" => Self::CreditCard,
-            "CORPORATE_CARD" | "CORP_CARD" | "COMMERCIAL_CARD" => Self::CorporateCard,
-            "INTERNATIONAL_CARD" | "INTL_CARD" | "FOREIGN_CARD" => Self::InternationalCard,
+            "UPI_AUTOPAY" | "UPIAUTOPAY" | "AUTOPAY" => Self::UpiAutopay,
+            "RUPAY" | "RUPAY_DEBIT" | "RUPAYDEBIT" | "RUPAY_DC" => Self::RupayDebit,
+            "DEBIT" | "DEBIT_CARD" | "DEBITCARD" | "DC" => Self::DebitCard,
+            "CREDIT" | "CREDIT_CARD" | "CREDITCARD" | "CC" | "CARD" => Self::CreditCard,
+            "CORPORATE_CARD" | "CORPORATECARD" | "CORP_CARD" | "COMMERCIAL_CARD" => {
+                Self::CorporateCard
+            }
+            "INTERNATIONAL_CARD" | "INTERNATIONALCARD" | "INTL_CARD" | "FOREIGN_CARD" => {
+                Self::InternationalCard
+            }
             "NETBANKING" | "NB" | "NET_BANKING" => Self::Netbanking,
             "WALLET" | "PREPAID" | "PPI" => Self::Wallet,
             "EMI" | "CARDLESS_EMI" | "NO_COST_EMI" => Self::Emi,
@@ -214,6 +240,18 @@ pub enum CardNetwork {
 }
 
 impl CardNetwork {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Visa => "VISA",
+            Self::Mastercard => "MASTERCARD",
+            Self::Rupay => "RUPAY",
+            Self::Amex => "AMEX",
+            Self::Diners => "DINERS",
+            Self::Discover => "DISCOVER",
+            Self::Unknown => "UNKNOWN",
+        }
+    }
+
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_uppercase().as_str() {
             "" | "NONE" | "NA" | "N/A" => None,
@@ -328,16 +366,34 @@ pub enum SettlementEntryKind {
 }
 
 impl SettlementEntryKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Payment => "PAYMENT",
+            Self::Refund => "REFUND",
+            Self::ChargebackDebit => "CHARGEBACK_DEBIT",
+            Self::ChargebackReversal => "CHARGEBACK_REVERSAL",
+            Self::Adjustment => "ADJUSTMENT",
+            Self::ReserveHold => "RESERVE_HOLD",
+            Self::ReserveRelease => "RESERVE_RELEASE",
+            Self::Payout => "PAYOUT",
+            Self::FeeDebit => "FEE_DEBIT",
+        }
+    }
+
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_uppercase().replace(['-', ' '], "_").as_str() {
             "" | "PAYMENT" | "SALE" | "CAPTURE" | "CREDIT" | "SETTLEMENT" => Self::Payment,
             "REFUND" | "REFUND_REVERSAL" | "PARTIAL_REFUND" => Self::Refund,
-            "CHARGEBACK" | "CHARGEBACK_DEBIT" | "DISPUTE" | "DISPUTE_DEBIT" => Self::ChargebackDebit,
-            "CHARGEBACK_REVERSAL" | "DISPUTE_WON" | "REPRESENTMENT_CREDIT" => Self::ChargebackReversal,
-            "RESERVE_HOLD" | "HOLD" | "ROLLING_RESERVE" => Self::ReserveHold,
-            "RESERVE_RELEASE" | "RELEASE" => Self::ReserveRelease,
+            "CHARGEBACK" | "CHARGEBACK_DEBIT" | "CHARGEBACKDEBIT" | "DISPUTE" | "DISPUTE_DEBIT" => {
+                Self::ChargebackDebit
+            }
+            "CHARGEBACK_REVERSAL" | "CHARGEBACKREVERSAL" | "DISPUTE_WON" | "REPRESENTMENT_CREDIT" => {
+                Self::ChargebackReversal
+            }
+            "RESERVE_HOLD" | "RESERVEHOLD" | "HOLD" | "ROLLING_RESERVE" => Self::ReserveHold,
+            "RESERVE_RELEASE" | "RESERVERELEASE" | "RELEASE" => Self::ReserveRelease,
             "PAYOUT" | "TRANSFER" => Self::Payout,
-            "FEE" | "FEE_DEBIT" | "PENALTY" => Self::FeeDebit,
+            "FEE" | "FEE_DEBIT" | "FEEDEBIT" | "PENALTY" => Self::FeeDebit,
             _ => Self::Adjustment,
         }
     }
@@ -382,6 +438,22 @@ pub struct GatewaySettlement {
 pub enum BankDirection {
     Credit,
     Debit,
+}
+
+impl BankDirection {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Credit => "CREDIT",
+            Self::Debit => "DEBIT",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "DEBIT" | "DR" | "DBIT" => Self::Debit,
+            _ => Self::Credit,
+        }
+    }
 }
 
 /// Leg 4: Corporate Bank Statement Line (HDFC / ICICI / Axis / SBI / MT940 / CAMT.053).
@@ -672,5 +744,67 @@ mod tests {
         assert_eq!(GatewayId::parse("Cashfree"), GatewayId::Cashfree);
         assert_eq!(GatewayId::parse("PayU"), GatewayId::Payu);
         assert_eq!(GatewayId::parse("Juspay"), GatewayId::Juspay);
+    }
+
+    #[test]
+    fn all_enum_variants_roundtrip_canonical_and_debug_strings() {
+        let rails = [
+            PaymentRail::Upi,
+            PaymentRail::UpiAutopay,
+            PaymentRail::RupayDebit,
+            PaymentRail::DebitCard,
+            PaymentRail::CreditCard,
+            PaymentRail::CorporateCard,
+            PaymentRail::InternationalCard,
+            PaymentRail::Netbanking,
+            PaymentRail::Wallet,
+            PaymentRail::Emi,
+            PaymentRail::Bnpl,
+            PaymentRail::Imps,
+            PaymentRail::Neft,
+            PaymentRail::Rtgs,
+            PaymentRail::Nach,
+            PaymentRail::Cod,
+            PaymentRail::Unknown,
+        ];
+        for r in rails {
+            assert_eq!(PaymentRail::parse(r.as_str()), r);
+            assert_eq!(PaymentRail::parse(&format!("{r:?}")), r);
+        }
+
+        let nets = [
+            CardNetwork::Visa,
+            CardNetwork::Mastercard,
+            CardNetwork::Rupay,
+            CardNetwork::Amex,
+            CardNetwork::Diners,
+            CardNetwork::Discover,
+            CardNetwork::Unknown,
+        ];
+        for n in nets {
+            assert_eq!(CardNetwork::parse(n.as_str()), Some(n));
+            assert_eq!(CardNetwork::parse(&format!("{n:?}")), Some(n));
+        }
+
+        let kinds = [
+            SettlementEntryKind::Payment,
+            SettlementEntryKind::Refund,
+            SettlementEntryKind::ChargebackDebit,
+            SettlementEntryKind::ChargebackReversal,
+            SettlementEntryKind::Adjustment,
+            SettlementEntryKind::ReserveHold,
+            SettlementEntryKind::ReserveRelease,
+            SettlementEntryKind::Payout,
+            SettlementEntryKind::FeeDebit,
+        ];
+        for k in kinds {
+            assert_eq!(SettlementEntryKind::parse(k.as_str()), k);
+            assert_eq!(SettlementEntryKind::parse(&format!("{k:?}")), k);
+        }
+
+        for d in [BankDirection::Credit, BankDirection::Debit] {
+            assert_eq!(BankDirection::parse(d.as_str()), d);
+            assert_eq!(BankDirection::parse(&format!("{d:?}")), d);
+        }
     }
 }

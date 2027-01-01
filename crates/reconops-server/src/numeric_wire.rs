@@ -215,9 +215,9 @@ pub async fn copy_binary_upsert_pg_settlements(
 
     for e in entries {
         let gw = e.gateway.canonical_name().to_string();
-        let kind = format!("{:?}", e.entry_kind);
-        let rail = format!("{:?}", e.payment_rail);
-        let net_card = e.card_network.map(|c| format!("{c:?}"));
+        let kind = e.entry_kind.as_str().to_string();
+        let rail = e.payment_rail.as_str().to_string();
+        let net_card = e.card_network.map(|c| c.as_str().to_string());
         let ccy = e.net_amount.currency.as_str().to_string();
         let gross = PgNumericI128(e.gross_amount.minor);
         let fee = PgNumericI128(e.fee_amount.minor);

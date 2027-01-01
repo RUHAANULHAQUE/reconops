@@ -9,7 +9,9 @@ use crate::audit_pg::{
     NewAuditEntry, append_audit_entry, load_and_verify_audit_chain,
     load_and_verify_merkle_checkpoints, mint_merkle_checkpoint,
 };
-use crate::numeric_wire::{PgNumericI128, copy_binary_upsert_pg_settlements};
+#[cfg(feature = "olap-polars")]
+use crate::numeric_wire::PgNumericI128;
+use crate::numeric_wire::copy_binary_upsert_pg_settlements;
 use crate::quotas::{QuotaError, QuotaLeaseManager};
 use crate::tenancy::{MultiTenantDb, TenantContext};
 use axum::extract::{ConnectInfo, Path, State};
@@ -17,16 +19,22 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+#[cfg(feature = "olap-polars")]
 use chrono::{NaiveDate, Utc};
 use ed25519_dalek::SigningKey;
+#[cfg(feature = "olap-polars")]
 use reconops_core::{
-    CategoryBlockerPolicy, ClientTelemetry, CurrencyCode, DisputeTrack, GatewayId,
-    GatewaySettlement, MakerCheckerAction, MoneyI128, OrgIsolationMode, PaymentRail,
-    QuotaDimension, RefundTrack, SettlementEntryKind, TelemetryTrust, TenantSlug,
+    BankDirection, BankStatement, CaptureTrack, CardNetwork, CurrencyCode, DisputeTrack,
+    GatewayId, MerchantOrder, MoneyI128, OrderStateLattice, PaymentRail, RefundTrack,
+    SettlementEntryKind,
+};
+use reconops_core::{
+    CategoryBlockerPolicy, ClientTelemetry, GatewaySettlement, MakerCheckerAction,
+    OrgIsolationMode, QuotaDimension, TelemetryTrust, TenantSlug,
 };
 use reconops_crypto::{
-    GENESIS_PREV_HASH, JcsValue, MasterKeyRing, hash_api_key, verify_client_telemetry_hmac,
-    verify_gateway_webhook_hmac,
+    EncryptedScriptBlob, GENESIS_PREV_HASH, JcsValue, MasterKeyRing, hash_api_key,
+    verify_client_telemetry_hmac, verify_gateway_webhook_hmac,
 };
 use reconops_lua::{LuaVmPool, SandboxLimits};
 use serde::{Deserialize, Serialize};
@@ -336,6 +344,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v2/webhooks/{gateway}", post(webhook_handler))
         .route("/v2/olap/sql", post(olap_sql_handler))
         .route("/v2/admin/scripts", post(upsert_encrypted_script_handler))
+        .route(
+            "/v2/admin/scripts/{slug}",
+            get(get_encrypted_script_handler),
+        )
+        .route("/v2/admin/keys", get(list_admin_keys_handler))
         .route("/v2/admin/keys/{key_id}/refill", post(admin_refill_key_handler))
         .route(
             "/v2/admin/keys/{key_id}/status",
@@ -513,91 +526,189 @@ async fn webhook_handler(
     })))
 }
 
+#[cfg(feature = "olap-polars")]
 #[derive(Debug, Deserialize)]
 struct OlapSqlRequest {
     sql: String,
 }
 
 #[cfg(feature = "olap-polars")]
-async fn olap_sql_handler(
-    State(state): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<ConnectionPeerInfo>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    Json(req): Json<OlapSqlRequest>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let caller = authenticate_request(&state, method.as_str(), uri.path(), &headers, &peer).await?;
+fn capture_track_from_i16(raw: i16) -> CaptureTrack {
+    match raw {
+        3 => CaptureTrack::Captured,
+        2 => CaptureTrack::PartiallyCaptured,
+        1 => CaptureTrack::Authorized,
+        0 => CaptureTrack::Created,
+        _ => CaptureTrack::NonCapturedFailed,
+    }
+}
 
-    reconops_olap::validate_readonly_sql(&req.sql, &["orders", "pg_settlements", "bank_statements"])
-        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "SQL_GUARD_REJECTED", e.to_string()))?;
+/// Executes a guarded, upstream Category-Data-Blocker-enforced Polars OLAP query over all
+/// referenced tenant tables (`orders`, `pg_settlements`, `bank_statements`) and charges
+/// `quota_rows_read_cost` on `QuotaDimension::RowsRead`. Shared by HTTP and gRPC handlers.
+#[cfg(feature = "olap-polars")]
+pub async fn execute_tenant_olap_query(
+    state: &AppState,
+    caller: &AuthenticatedCaller,
+    sql: &str,
+) -> Result<reconops_olap::OlapQueryResult, ApiError> {
+    let referenced = reconops_olap::validate_readonly_sql(
+        sql,
+        &["orders", "pg_settlements", "bank_statements"],
+    )
+    .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "SQL_GUARD_REJECTED", e.to_string()))?;
 
-    let mut client = state
-        .db
-        .connect_tokio_postgres()
-        .await
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "PG_CONNECT", e.to_string()))?;
-    let pg_tx = client
-        .transaction()
-        .await
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "PG_TX", e.to_string()))?;
-    MultiTenantDb::scope_tokio_pg_tx(&pg_tx, &caller.tenant)
-        .await
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "PG_SCOPE", e.to_string()))?;
+    let mut orders = Vec::new();
+    let mut settlements = Vec::new();
+    let mut bank_statements = Vec::new();
 
-    let rows = pg_tx
-        .query(
-            "SELECT id, gateway, order_id, pg_payment_id, utr_number, entry_kind, payment_rail,
-                    currency, gross_minor, fee_minor, tax_minor, tds_minor, net_minor, settled_date
-             FROM gateway_settlements
-             WHERE org_id = $1",
-            &[&caller.tenant.org_id],
-        )
-        .await
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "PG_SELECT", e.to_string()))?;
-    pg_tx
-        .commit()
-        .await
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "PG_COMMIT", e.to_string()))?;
+    if !referenced.is_empty() {
+        let mut client = state
+            .db
+            .connect_tokio_postgres()
+            .await
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "PG_CONNECT", e.to_string()))?;
+        let pg_tx = client
+            .transaction()
+            .await
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "PG_TX", e.to_string()))?;
+        MultiTenantDb::scope_tokio_pg_tx(&pg_tx, &caller.tenant)
+            .await
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "PG_SCOPE", e.to_string()))?;
 
-    let mut settlements = Vec::with_capacity(rows.len());
-    for r in rows {
-        let ccy = CurrencyCode::from_iso(r.get::<_, &str>(7)).unwrap_or(CurrencyCode::INR);
-        settlements.push(GatewaySettlement {
-            id: r.get(0),
-            org_id: caller.tenant.org_id,
-            gateway: GatewayId::parse(r.get(1)),
-            order_id: r.get(2),
-            pg_payment_id: r.get(3),
-            pg_settlement_id: None,
-            rrn: None,
-            utr_number: r.get(4),
-            entry_kind: SettlementEntryKind::parse(r.get(5)),
-            payment_rail: PaymentRail::parse(r.get(6)),
-            card_network: None,
-            gross_amount: MoneyI128::new(r.get::<_, PgNumericI128>(8).0, ccy),
-            fee_amount: MoneyI128::new(r.get::<_, PgNumericI128>(9).0, ccy),
-            tax_amount: MoneyI128::new(r.get::<_, PgNumericI128>(10).0, ccy),
-            tds_amount: MoneyI128::new(r.get::<_, PgNumericI128>(11).0, ccy),
-            net_amount: MoneyI128::new(r.get::<_, PgNumericI128>(12).0, ccy),
-            fx_leg: None,
-            settled_date: r.get::<_, NaiveDate>(13),
-            settled_at: None,
-            refund_track: RefundTrack::None,
-            dispute_track: DisputeTrack::None,
-            is_carry_forward_negative: false,
-            metadata: BTreeMap::new(),
-        });
+        if referenced.contains("orders") {
+            let rows = pg_tx
+                .query(
+                    "SELECT id, order_id, pg_payment_id, rrn, gateway, payment_rail, card_network,
+                            currency, gross_minor, customer_surcharge_minor, order_date,
+                            customer_ref, business_unit, capture_track
+                     FROM merchant_orders
+                     WHERE org_id = $1",
+                    &[&caller.tenant.org_id],
+                )
+                .await
+                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "PG_SELECT_ORDERS", e.to_string()))?;
+            orders.reserve(rows.len());
+            for r in rows {
+                let ccy = CurrencyCode::from_iso(r.get::<_, &str>(7)).unwrap_or(CurrencyCode::INR);
+                let ct = capture_track_from_i16(r.get::<_, i16>(13));
+                orders.push(MerchantOrder {
+                    id: r.get(0),
+                    org_id: caller.tenant.org_id,
+                    order_id: r.get(1),
+                    pg_payment_id: r.get(2),
+                    rrn: r.get(3),
+                    gateway: GatewayId::parse(r.get(4)),
+                    payment_rail: PaymentRail::parse(r.get(5)),
+                    card_network: r.get::<_, Option<String>>(6).as_deref().and_then(CardNetwork::parse),
+                    gross_amount: MoneyI128::new(r.get::<_, PgNumericI128>(8).0, ccy),
+                    customer_surcharge: MoneyI128::new(r.get::<_, PgNumericI128>(9).0, ccy),
+                    order_date: r.get::<_, NaiveDate>(10),
+                    captured_at: None,
+                    customer_ref: r.get(11),
+                    business_unit: r.get(12),
+                    capture_track: ct,
+                    state_lattice: OrderStateLattice {
+                        capture: ct,
+                        ..Default::default()
+                    },
+                    metadata: BTreeMap::new(),
+                });
+            }
+        }
+
+        if referenced.contains("pg_settlements") {
+            let rows = pg_tx
+                .query(
+                    "SELECT id, gateway, order_id, pg_payment_id, pg_settlement_id, rrn, utr_number,
+                            entry_kind, payment_rail, card_network, currency,
+                            gross_minor, fee_minor, tax_minor, tds_minor, net_minor,
+                            settled_date, is_carry_forward_neg
+                     FROM gateway_settlements
+                     WHERE org_id = $1",
+                    &[&caller.tenant.org_id],
+                )
+                .await
+                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "PG_SELECT_PG", e.to_string()))?;
+            settlements.reserve(rows.len());
+            for r in rows {
+                let ccy = CurrencyCode::from_iso(r.get::<_, &str>(10)).unwrap_or(CurrencyCode::INR);
+                settlements.push(GatewaySettlement {
+                    id: r.get(0),
+                    org_id: caller.tenant.org_id,
+                    gateway: GatewayId::parse(r.get(1)),
+                    order_id: r.get(2),
+                    pg_payment_id: r.get(3),
+                    pg_settlement_id: r.get(4),
+                    rrn: r.get(5),
+                    utr_number: r.get(6),
+                    entry_kind: SettlementEntryKind::parse(r.get(7)),
+                    payment_rail: PaymentRail::parse(r.get(8)),
+                    card_network: r.get::<_, Option<String>>(9).as_deref().and_then(CardNetwork::parse),
+                    gross_amount: MoneyI128::new(r.get::<_, PgNumericI128>(11).0, ccy),
+                    fee_amount: MoneyI128::new(r.get::<_, PgNumericI128>(12).0, ccy),
+                    tax_amount: MoneyI128::new(r.get::<_, PgNumericI128>(13).0, ccy),
+                    tds_amount: MoneyI128::new(r.get::<_, PgNumericI128>(14).0, ccy),
+                    net_amount: MoneyI128::new(r.get::<_, PgNumericI128>(15).0, ccy),
+                    fx_leg: None,
+                    settled_date: r.get::<_, NaiveDate>(16),
+                    settled_at: None,
+                    refund_track: RefundTrack::None,
+                    dispute_track: DisputeTrack::None,
+                    is_carry_forward_negative: r.get(17),
+                    metadata: BTreeMap::new(),
+                });
+            }
+        }
+
+        if referenced.contains("bank_statements") {
+            let rows = pg_tx
+                .query(
+                    "SELECT id, bank_name, bank_account, utr_number, direction, currency,
+                            signed_minor, value_date, booking_date, narration,
+                            closing_balance_minor, statement_ref
+                     FROM bank_statements
+                     WHERE org_id = $1",
+                    &[&caller.tenant.org_id],
+                )
+                .await
+                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "PG_SELECT_BANK", e.to_string()))?;
+            bank_statements.reserve(rows.len());
+            for r in rows {
+                let ccy = CurrencyCode::from_iso(r.get::<_, &str>(5)).unwrap_or(CurrencyCode::INR);
+                bank_statements.push(BankStatement {
+                    id: r.get(0),
+                    org_id: caller.tenant.org_id,
+                    bank_name: r.get(1),
+                    bank_account: r.get(2),
+                    utr_number: r.get(3),
+                    direction: BankDirection::parse(r.get(4)),
+                    signed_amount: MoneyI128::new(r.get::<_, PgNumericI128>(6).0, ccy),
+                    value_date: r.get::<_, NaiveDate>(7),
+                    booking_date: r.get(8),
+                    narration: r.get(9),
+                    closing_balance: r
+                        .get::<_, Option<PgNumericI128>>(10)
+                        .map(|n| MoneyI128::new(n.0, ccy)),
+                    statement_ref: r.get(11),
+                });
+            }
+        }
+
+        pg_tx
+            .commit()
+            .await
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "PG_COMMIT", e.to_string()))?;
     }
 
     let today = Utc::now().date_naive();
-    let sql_owned = req.sql.clone();
+    let sql_owned = sql.to_string();
     let policy_owned = caller.policy.clone();
     let result = tokio::task::spawn_blocking(move || {
         let ds = reconops_olap::OlapDataset {
-            orders: &[],
+            orders: &orders,
             pg_settlements: &settlements,
-            bank_statements: &[],
+            bank_statements: &bank_statements,
         };
         reconops_olap::execute_guarded_sql(&sql_owned, &policy_owned, today, &ds)
     })
@@ -616,6 +727,20 @@ async fn olap_sql_handler(
         )
         .await?;
 
+    Ok(result)
+}
+
+#[cfg(feature = "olap-polars")]
+async fn olap_sql_handler(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<ConnectionPeerInfo>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Json(req): Json<OlapSqlRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let caller = authenticate_request(&state, method.as_str(), uri.path(), &headers, &peer).await?;
+    let result = execute_tenant_olap_query(&state, &caller, &req.sql).await?;
     Ok(Json(serde_json::to_value(result).unwrap_or_default()))
 }
 
@@ -655,50 +780,93 @@ async fn upsert_encrypted_script_handler(
     reconops_lua::SandboxedLuaVm::from_source(&req.source, SandboxLimits::default())
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "LUA_SANDBOX_REJECTED", e.to_string()))?;
 
-    let script_id = Uuid::now_v7();
-    let blob = state
-        .master_keys
-        .encrypt_script(caller.tenant.org_id, script_id, 1, &req.source)
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "VAULT_ENCRYPT", e.to_string()))?;
-
     let mut tx = state
         .db
         .begin_tenant_tx(&caller.tenant)
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "TX_ERR", e.to_string()))?;
 
-    sqlx::query(
-        "INSERT INTO encrypted_scripts (
-            script_id, org_id, slug, script_kind, key_version, script_revision,
-            nonce, ciphertext, plaintext_blake3, updated_by
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-        ON CONFLICT (org_id, slug) DO UPDATE SET
-            key_version = EXCLUDED.key_version,
-            script_revision = encrypted_scripts.script_revision + 1,
-            nonce = EXCLUDED.nonce,
-            ciphertext = EXCLUDED.ciphertext,
-            plaintext_blake3 = EXCLUDED.plaintext_blake3,
-            updated_by = EXCLUDED.updated_by,
-            updated_at = now()",
+    // Resolve existing (script_id, script_revision) under row lock BEFORE AES-256-GCM encryption
+    // so the 44-byte AAD (`org_id || script_id || key_version || script_revision`) matches stored columns!
+    let existing: Option<(Uuid, i64)> = sqlx::query_as(
+        "SELECT script_id, script_revision
+         FROM encrypted_scripts
+         WHERE org_id = $1 AND slug = $2
+         FOR UPDATE",
     )
-    .bind(script_id)
     .bind(caller.tenant.org_id)
     .bind(&req.slug)
-    .bind(&req.script_kind)
-    .bind(blob.key_version as i32)
-    .bind(blob.script_revision as i64)
-    .bind(blob.nonce.as_slice())
-    .bind(blob.ciphertext.as_slice())
-    .bind(&blob.plaintext_blake3_hex)
-    .bind(caller.key_id.to_string())
-    .execute(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "SCRIPT_SAVE_ERR", e.to_string()))?;
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "SCRIPT_LOOKUP_ERR", e.to_string()))?;
+
+    let (script_id, blob) = if let Some((existing_id, existing_rev)) = existing {
+        let next_rev = u64::try_from(existing_rev).unwrap_or(0).saturating_add(1);
+        let blob = state
+            .master_keys
+            .encrypt_script(caller.tenant.org_id, existing_id, next_rev, &req.source)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "VAULT_ENCRYPT", e.to_string()))?;
+        sqlx::query(
+            "UPDATE encrypted_scripts
+             SET script_kind = $1,
+                 key_version = $2,
+                 script_revision = $3,
+                 nonce = $4,
+                 ciphertext = $5,
+                 plaintext_blake3 = $6,
+                 updated_by = $7,
+                 updated_at = now()
+             WHERE org_id = $8 AND script_id = $9",
+        )
+        .bind(&req.script_kind)
+        .bind(blob.key_version as i32)
+        .bind(blob.script_revision as i64)
+        .bind(blob.nonce.as_slice())
+        .bind(blob.ciphertext.as_slice())
+        .bind(&blob.plaintext_blake3_hex)
+        .bind(caller.key_id.to_string())
+        .bind(caller.tenant.org_id)
+        .bind(existing_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "SCRIPT_UPDATE_ERR", e.to_string()))?;
+        (existing_id, blob)
+    } else {
+        let new_id = Uuid::now_v7();
+        let blob = state
+            .master_keys
+            .encrypt_script(caller.tenant.org_id, new_id, 1, &req.source)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "VAULT_ENCRYPT", e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO encrypted_scripts (
+                script_id, org_id, slug, script_kind, key_version, script_revision,
+                nonce, ciphertext, plaintext_blake3, updated_by
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        )
+        .bind(new_id)
+        .bind(caller.tenant.org_id)
+        .bind(&req.slug)
+        .bind(&req.script_kind)
+        .bind(blob.key_version as i32)
+        .bind(blob.script_revision as i64)
+        .bind(blob.nonce.as_slice())
+        .bind(blob.ciphertext.as_slice())
+        .bind(&blob.plaintext_blake3_hex)
+        .bind(caller.key_id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "SCRIPT_SAVE_ERR", e.to_string()))?;
+        (new_id, blob)
+    };
 
     let tel_jcs = telemetry_to_jcs(&caller.telemetry);
     let after_jcs = JcsValue::Object(vec![
         ("slug".into(), JcsValue::Str(req.slug.clone())),
         ("key_version".into(), JcsValue::SafeInt(i64::from(blob.key_version))),
+        (
+            "script_revision".into(),
+            JcsValue::SafeInt(blob.script_revision as i64),
+        ),
         (
             "plaintext_blake3".into(),
             JcsValue::Str(blob.plaintext_blake3_hex.clone()),
@@ -728,7 +896,180 @@ async fn upsert_encrypted_script_handler(
         "script_id": script_id,
         "slug": req.slug,
         "key_version": blob.key_version,
+        "script_revision": blob.script_revision,
         "plaintext_blake3": blob.plaintext_blake3_hex
+    })))
+}
+
+async fn get_encrypted_script_handler(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<ConnectionPeerInfo>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let caller = authenticate_request(&state, method.as_str(), uri.path(), &headers, &peer).await?;
+    if !caller.policy.allow_script_admin {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "SCRIPT_ADMIN_REQUIRED",
+            "only Admin keys may read/write encrypted Lua scripts",
+        ));
+    }
+
+    let mut tx = state
+        .db
+        .begin_tenant_tx(&caller.tenant)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "TX_ERR", e.to_string()))?;
+
+    #[allow(clippy::type_complexity)]
+    let row: Option<(Uuid, String, i32, i64, Vec<u8>, Vec<u8>, String)> = sqlx::query_as(
+        "SELECT script_id, script_kind, key_version, script_revision, nonce, ciphertext, plaintext_blake3
+         FROM encrypted_scripts
+         WHERE org_id = $1 AND slug = $2",
+    )
+    .bind(caller.tenant.org_id)
+    .bind(&slug)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "SCRIPT_FETCH_ERR", e.to_string()))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "TX_COMMIT", e.to_string()))?;
+
+    let Some((script_id, script_kind, key_version, script_revision, nonce_vec, ciphertext, blake3_hex)) =
+        row
+    else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "SCRIPT_NOT_FOUND",
+            format!("no encrypted script found for slug '{slug}'"),
+        ));
+    };
+
+    let nonce: [u8; 12] = nonce_vec.try_into().map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "CORRUPT_NONCE",
+            "stored AES-GCM nonce is not 12 bytes",
+        )
+    })?;
+    let blob = EncryptedScriptBlob {
+        org_id: caller.tenant.org_id,
+        script_id,
+        key_version: key_version as u32,
+        script_revision: script_revision as u64,
+        nonce,
+        ciphertext,
+        plaintext_blake3_hex: blake3_hex.clone(),
+    };
+    let source = state
+        .master_keys
+        .decrypt_script(&blob)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "VAULT_DECRYPT", e.to_string()))?;
+
+    Ok(Json(serde_json::json!({
+        "script_id": script_id,
+        "slug": slug,
+        "script_kind": script_kind,
+        "key_version": blob.key_version,
+        "script_revision": blob.script_revision,
+        "plaintext_blake3": blake3_hex,
+        "source": source.as_str()
+    })))
+}
+
+async fn list_admin_keys_handler(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<ConnectionPeerInfo>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let caller = authenticate_request(&state, method.as_str(), uri.path(), &headers, &peer).await?;
+    if !caller.policy.allow_maker_checker_approve {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "ADMIN_REQUIRED",
+            "Admin role required to inspect API keys and 4D quota usage",
+        ));
+    }
+
+    let mut tx = state
+        .db
+        .shared_pool
+        .begin()
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "TX_ERR", e.to_string()))?;
+    sqlx::query("SELECT set_config('reconops.org_id', $1, true)")
+        .bind(caller.tenant.org_id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "RLS_SCOPE_ERR", e.to_string()))?;
+
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        Uuid,
+        String,
+        String,
+        String,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        String,
+    )> = sqlx::query_as(
+        "SELECT k.key_id, k.label, c.name, k.status,
+                k.requests_used, k.requests_limit,
+                k.rows_read_used, k.rows_read_limit,
+                k.rows_ingested_used, k.rows_ingested_limit,
+                k.exports_used, k.exports_limit,
+                k.created_by
+         FROM public.api_keys k
+         JOIN public.access_categories c ON c.category_id = k.category_id
+         WHERE k.org_id = $1
+         ORDER BY k.created_at ASC",
+    )
+    .bind(caller.tenant.org_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "KEYS_LIST_ERR", e.to_string()))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "TX_COMMIT", e.to_string()))?;
+
+    let keys: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|r| {
+            serde_json::json!({
+                "key_id": r.0,
+                "label": r.1,
+                "category": r.2,
+                "status": r.3,
+                "requests_used": r.4,
+                "requests_limit": r.5,
+                "rows_read_used": r.6,
+                "rows_read_limit": r.7,
+                "rows_ingested_used": r.8,
+                "rows_ingested_limit": r.9,
+                "exports_used": r.10,
+                "exports_limit": r.11,
+                "created_by": r.12
+            })
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!({
+        "org_id": caller.tenant.org_id,
+        "keys": keys
     })))
 }
 

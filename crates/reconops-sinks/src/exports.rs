@@ -51,11 +51,11 @@ pub fn export_settlements_bytes(
             );
             for e in filtered {
                 out.push_str(&format!(
-                    "{},{},{},{:?},{},{},{},{},{},{},{},{}\n",
+                    "{},{},{},{},{},{},{},{},{},{},{},{}\n",
                     csv_escape(&e.id),
                     csv_escape(e.gateway.canonical_name()),
                     csv_escape(e.order_id.as_deref().unwrap_or("")),
-                    e.entry_kind,
+                    e.entry_kind.as_str(),
                     e.net_amount.currency.as_str(),
                     e.gross_amount.minor,
                     e.fee_amount.minor,

@@ -46,6 +46,7 @@ pub struct DemoWorkspaceState {
     pub orders: Vec<MerchantOrder>,
     pub switch_attempts: Vec<SwitchAttempt>,
     pub pg_settlements: Vec<GatewaySettlement>,
+    #[cfg_attr(not(feature = "olap-polars"), allow(dead_code))]
     pub bank_statements: Vec<BankStatement>,
     pub recon_output: ReconciliationOutput,
     pub erp_vouchers: Vec<ErpJournalVoucher>,

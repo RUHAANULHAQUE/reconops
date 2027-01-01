@@ -132,36 +132,52 @@ pub fn run_interactive_tui(
 
     let mut active_tab: usize = 0;
     let mut selected_row: usize = 0;
+    let mut lock_screen_drawn = false;
 
     let res = loop {
         if lock.should_auto_lock() {
             let _ = lock.lock_and_wipe(terminal.backend_mut());
             let _ = terminal.clear();
+            lock_screen_drawn = false;
         }
 
-        // While locked, NEVER render ledger frames — render ONLY the lock screen!
+        // While locked, NEVER render ledger frames and pause periodic 200ms ticks —
+        // draw the lock screen once per state change and block cleanly until keypress.
         if lock.locked {
-            terminal.draw(|f| draw_lock_screen(f, &lock))?;
-        } else {
-            terminal.draw(|f| draw_main_ui(f, &state, active_tab, selected_row))?;
+            if !lock_screen_drawn {
+                terminal.draw(|f| draw_lock_screen(f, &lock))?;
+                lock_screen_drawn = true;
+            }
+            if let Event::Key(key) = event::read()? {
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                match key.code {
+                    KeyCode::Char(c) => {
+                        lock.push_pin_char(c);
+                        lock_screen_drawn = false;
+                    }
+                    KeyCode::Backspace => {
+                        lock.pop_pin_char();
+                        lock_screen_drawn = false;
+                    }
+                    KeyCode::Enter => {
+                        let _ = lock.attempt_unlock();
+                        lock_screen_drawn = false;
+                    }
+                    KeyCode::Esc => break Ok(()),
+                    _ => {}
+                }
+            }
+            continue;
         }
+
+        terminal.draw(|f| draw_main_ui(f, &state, active_tab, selected_row))?;
 
         if event::poll(Duration::from_millis(200))?
             && let Event::Key(key) = event::read()?
         {
             if key.kind != KeyEventKind::Press {
-                continue;
-            }
-            if lock.locked {
-                match key.code {
-                    KeyCode::Char(c) => lock.push_pin_char(c),
-                    KeyCode::Backspace => lock.pop_pin_char(),
-                    KeyCode::Enter => {
-                        let _ = lock.attempt_unlock();
-                    }
-                    KeyCode::Esc => break Ok(()),
-                    _ => {}
-                }
                 continue;
             }
 
@@ -201,6 +217,7 @@ pub fn run_interactive_tui(
                 KeyCode::Char('l') => {
                     let _ = lock.lock_and_wipe(terminal.backend_mut());
                     let _ = terminal.clear();
+                    lock_screen_drawn = false;
                 }
                 KeyCode::Char('v') => {
                     state.active_as_engineer = !state.active_as_engineer;

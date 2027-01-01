@@ -192,25 +192,43 @@ pub mod service {
             .await
             .map_err(|e| Status::unauthenticated(e.message))?;
             let sql = request.into_inner().sql;
-            reconops_olap::validate_readonly_sql(&sql, &["orders", "pg_settlements", "bank_statements"])
-                .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            self.state
-                .quotas
-                .consume(
-                    &self.state.db.shared_pool,
-                    caller.tenant.org_id,
-                    caller.key_id,
-                    QuotaDimension::RowsRead,
-                    1,
-                )
-                .await
-                .map_err(|e| Status::resource_exhausted(e.to_string()))?;
-            Ok(Response::new(OlapSqlResponse {
-                columns: vec!["status".to_string()],
-                rows_json: vec!["[\"validated\"]".to_string()],
-                post_rls_rows_scanned: 0,
-                quota_rows_read_cost: 1,
-            }))
+
+            #[cfg(feature = "olap-polars")]
+            {
+                let result = crate::api::execute_tenant_olap_query(&self.state, &caller, &sql)
+                    .await
+                    .map_err(|e| match e.status {
+                        axum::http::StatusCode::BAD_REQUEST => Status::invalid_argument(e.message),
+                        axum::http::StatusCode::TOO_MANY_REQUESTS => {
+                            Status::resource_exhausted(e.message)
+                        }
+                        axum::http::StatusCode::FORBIDDEN => Status::permission_denied(e.message),
+                        axum::http::StatusCode::UNAUTHORIZED => Status::unauthenticated(e.message),
+                        _ => Status::internal(e.message),
+                    })?;
+
+                let mut rows_json = Vec::with_capacity(result.rows.len());
+                for row in &result.rows {
+                    let encoded = serde_json::to_string(row)
+                        .map_err(|e| Status::internal(e.to_string()))?;
+                    rows_json.push(encoded);
+                }
+
+                Ok(Response::new(OlapSqlResponse {
+                    columns: result.columns,
+                    rows_json,
+                    post_rls_rows_scanned: result.post_rls_rows_scanned,
+                    quota_rows_read_cost: result.quota_rows_read_cost,
+                }))
+            }
+
+            #[cfg(not(feature = "olap-polars"))]
+            {
+                let _ = (caller, sql);
+                Err(Status::unimplemented(
+                    "reconopsd compiled without olap-polars feature",
+                ))
+            }
         }
 
         async fn verify_audit(

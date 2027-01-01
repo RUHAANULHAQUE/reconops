@@ -28,7 +28,9 @@ use security::{
     harden_linux_process, harvest_env_api_key_single_threaded, reject_cli_secret_flags,
     resolve_api_key,
 };
-use std::io::{self, IsTerminal, Read, Write};
+#[cfg(feature = "olap-polars")]
+use std::io::Read;
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use zeroize::Zeroizing;
@@ -43,6 +45,10 @@ struct Cli {
     /// Optional path to 0600 credentials file (defaults to ~/.config/reconops/credentials)
     #[arg(long, global = true)]
     credentials_file: Option<PathBuf>,
+
+    /// Read API key securely from stdin into Zeroizing memory (avoids CLI argv leakage)
+    #[arg(long, global = true, default_value_t = false)]
+    credentials_stdin: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -343,7 +349,11 @@ fn run_cli(cli: Cli, harvested_env_key: Option<Zeroizing<String>>) -> anyhow::Re
             action,
             sql,
         } => {
-            let api_key = resolve_api_key(cli.credentials_file.as_deref(), harvested_env_key)?;
+            let api_key = resolve_api_key(
+                cli.credentials_file.as_deref(),
+                cli.credentials_stdin,
+                harvested_env_key,
+            )?;
             // Now that env is clean & key is Zeroizing, build Tokio runtime
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

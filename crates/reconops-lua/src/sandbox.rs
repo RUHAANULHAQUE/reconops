@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 32 * 1024 * 1024; // 32 MiB
 pub const DEFAULT_INSTRUCTION_BUDGET: u64 = 1_000_000;
@@ -57,6 +58,113 @@ impl Default for SandboxLimits {
     }
 }
 
+/// Compiles text-only Lua 5.4 source into pre-compiled bytecode stored inside `Zeroizing<Vec<u8>>`.
+/// Rejects raw `\x1bLua` binary bytecode upfront before touching Lua.
+pub fn compile_text_to_bytecode(source: &str) -> Result<Zeroizing<Vec<u8>>, LuaSandboxError> {
+    if source.as_bytes().starts_with(b"\x1bLua") {
+        return Err(LuaSandboxError::BinaryBytecodeForbidden);
+    }
+    let compiler = Lua::new_with(StdLib::NONE, LuaOptions::default())?;
+    compiler.set_memory_limit(DEFAULT_MEMORY_LIMIT_BYTES)?;
+    let func = compiler
+        .load(source)
+        .set_mode(ChunkMode::Text)
+        .set_name("tenant_script.lua")
+        .into_function()?;
+    Ok(Zeroizing::new(func.dump(false)))
+}
+
+fn configure_hardened_lua(
+    limits: SandboxLimits,
+) -> Result<(Lua, Arc<AtomicU64>), LuaSandboxError> {
+    let stdlib = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8;
+    let lua = Lua::new_with(stdlib, LuaOptions::default())?;
+    lua.set_memory_limit(limits.memory_bytes)?;
+
+    let globals = lua.globals();
+    // Strip dangerous globals that could escape sandbox or probe host state
+    for forbidden in [
+        "collectgarbage",
+        "dofile",
+        "loadfile",
+        "io",
+        "os",
+        "package",
+        "debug",
+        "require",
+    ] {
+        globals.set(forbidden, Value::Nil)?;
+    }
+
+    // Replace `load` with a text-only wrapper rejecting binary bytecode (`\x1bLua` or mode "b")
+    let safe_load = lua.create_function(
+        |lua_ctx, (code, name, mode, env): (String, Option<String>, Option<String>, Option<Table>)| {
+            if code.as_bytes().starts_with(b"\x1bLua") {
+                return Err(mlua::Error::RuntimeError(
+                    "binary Lua bytecode is forbidden in sandbox".into(),
+                ));
+            }
+            if let Some(m) = mode.as_deref()
+                && m.contains('b')
+            {
+                return Err(mlua::Error::RuntimeError(
+                    "binary load mode 'b' is forbidden in sandbox".into(),
+                ));
+            }
+            let mut chunk = lua_ctx.load(&code).set_mode(ChunkMode::Text);
+            if let Some(n) = name {
+                chunk = chunk.set_name(n);
+            }
+            if let Some(e) = env {
+                chunk = chunk.set_environment(e);
+            }
+            chunk.into_function()
+        },
+    )?;
+    globals.set("load", safe_load)?;
+
+    // Freeze BOTH the global `string` library table (read-only proxy) AND `getmetatable("")`
+    // so scripts cannot monkey-patch `string.sub = ...` or mutate string prototypes.
+    lua.load(
+        r#"
+        local real_string = string
+        local frozen_string = setmetatable({}, {
+            __index = real_string,
+            __newindex = function() error("string library is frozen") end,
+            __metatable = "locked",
+        })
+        string = frozen_string
+        local smt = getmetatable("")
+        if type(smt) == "table" then
+            smt.__index = frozen_string
+            smt.__newindex = function() error("string metatable is frozen") end
+            smt.__metatable = "locked"
+        end
+        "#,
+    )
+    .set_mode(ChunkMode::Text)
+    .exec()?;
+
+    // Install CPU instruction budget hook
+    let counter = Arc::new(AtomicU64::new(0));
+    let counter_hook = Arc::clone(&counter);
+    let budget = limits.max_instructions;
+    lua.set_hook(
+        HookTriggers::new().every_nth_instruction(HOOK_STRIDE),
+        move |_lua, _debug| {
+            let prev = counter_hook.fetch_add(u64::from(HOOK_STRIDE), Ordering::Relaxed);
+            if prev.saturating_add(u64::from(HOOK_STRIDE)) > budget {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "Lua CPU instruction budget exceeded ({budget} instructions)"
+                )));
+            }
+            Ok(mlua::VmState::Continue)
+        },
+    )?;
+
+    Ok((lua, counter))
+}
+
 /// A single hardened Lua 5.4 VM instance loaded with a compiled script.
 pub struct SandboxedLuaVm {
     lua: Lua,
@@ -72,87 +180,33 @@ impl SandboxedLuaVm {
             return Err(LuaSandboxError::BinaryBytecodeForbidden);
         }
 
-        let stdlib = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8;
-        let lua = Lua::new_with(stdlib, LuaOptions::default())?;
-        lua.set_memory_limit(limits.memory_bytes)?;
-
-        let globals = lua.globals();
-        // Strip dangerous globals that could escape sandbox or probe host state
-        for forbidden in [
-            "collectgarbage",
-            "dofile",
-            "loadfile",
-            "io",
-            "os",
-            "package",
-            "debug",
-            "require",
-        ] {
-            globals.set(forbidden, Value::Nil)?;
-        }
-
-        // Replace `load` with a text-only wrapper rejecting binary bytecode (`\x1bLua` or mode "b")
-        let safe_load = lua.create_function(
-            |lua_ctx, (code, name, mode, env): (String, Option<String>, Option<String>, Option<Table>)| {
-                if code.as_bytes().starts_with(b"\x1bLua") {
-                    return Err(mlua::Error::RuntimeError(
-                        "binary Lua bytecode is forbidden in sandbox".into(),
-                    ));
-                }
-                if let Some(m) = mode.as_deref()
-                    && m.contains('b')
-                {
-                    return Err(mlua::Error::RuntimeError(
-                        "binary load mode 'b' is forbidden in sandbox".into(),
-                    ));
-                }
-                let mut chunk = lua_ctx.load(&code).set_mode(ChunkMode::Text);
-                if let Some(n) = name {
-                    chunk = chunk.set_name(n);
-                }
-                if let Some(e) = env {
-                    chunk = chunk.set_environment(e);
-                }
-                chunk.into_function()
-            },
-        )?;
-        globals.set("load", safe_load)?;
-
-        // Freeze the global `string` metatable (`getmetatable("")`) to prevent prototype pollution
-        lua.load(
-            r#"
-            local smt = getmetatable("")
-            if type(smt) == "table" then
-                smt.__newindex = function() error("string metatable is frozen") end
-                smt.__metatable = "locked"
-            end
-            "#,
-        )
-        .set_mode(ChunkMode::Text)
-        .exec()?;
-
-        // Install CPU instruction budget hook
-        let counter = Arc::new(AtomicU64::new(0));
-        let counter_hook = Arc::clone(&counter);
-        let budget = limits.max_instructions;
-        lua.set_hook(
-            HookTriggers::new().every_nth_instruction(HOOK_STRIDE),
-            move |_lua, _debug| {
-                let prev = counter_hook.fetch_add(u64::from(HOOK_STRIDE), Ordering::Relaxed);
-                if prev.saturating_add(u64::from(HOOK_STRIDE)) > budget {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "Lua CPU instruction budget exceeded ({budget} instructions)"
-                    )));
-                }
-                Ok(mlua::VmState::Continue)
-            },
-        )?;
+        let (lua, counter) = configure_hardened_lua(limits)?;
 
         // Compile & evaluate the tenant script in strict Text mode
         counter.store(0, Ordering::Relaxed);
         lua.load(source)
             .set_mode(ChunkMode::Text)
             .set_name("tenant_script.lua")
+            .exec()?;
+
+        Ok(Self {
+            lua,
+            instruction_counter: counter,
+            max_instructions: limits.max_instructions,
+        })
+    }
+
+    /// Creates a hardened Lua 5.4 VM from trusted internal bytecode previously produced by
+    /// `compile_text_to_bytecode` (avoids storing decrypted plaintext source in the VM pool).
+    pub fn from_trusted_bytecode(
+        bytecode: &[u8],
+        limits: SandboxLimits,
+    ) -> Result<Self, LuaSandboxError> {
+        let (lua, counter) = configure_hardened_lua(limits)?;
+        counter.store(0, Ordering::Relaxed);
+        lua.load(bytecode)
+            .set_mode(ChunkMode::Binary)
+            .set_name("tenant_script.luac")
             .exec()?;
 
         Ok(Self {
@@ -286,13 +340,16 @@ fn blake3_hex_helper(bytes: &[u8]) -> String {
     reconops_crypto::hash_api_key(&String::from_utf8_lossy(bytes))
 }
 
+type ScriptKey = (Uuid, u64);
+type CompiledBytecodeMap = BTreeMap<ScriptKey, Zeroizing<Vec<u8>>>;
+
 /// Thread-safe pool of pre-compiled Lua VMs keyed by `(script_id, revision)` so high-TPS workers
-/// reuse compiled VMs without re-parsing Lua on every row.
+/// reuse compiled VMs without re-parsing Lua or retaining decrypted plaintext source in RAM.
 pub struct LuaVmPool {
     limits: SandboxLimits,
     max_per_script: usize,
-    pools: Mutex<BTreeMap<(Uuid, u64), Vec<SandboxedLuaVm>>>,
-    sources: Mutex<BTreeMap<(Uuid, u64), String>>,
+    pools: Mutex<BTreeMap<ScriptKey, Vec<SandboxedLuaVm>>>,
+    compiled: Mutex<CompiledBytecodeMap>,
 }
 
 impl LuaVmPool {
@@ -301,14 +358,20 @@ impl LuaVmPool {
             limits,
             max_per_script: max_per_script.max(1),
             pools: Mutex::new(BTreeMap::new()),
-            sources: Mutex::new(BTreeMap::new()),
+            compiled: Mutex::new(BTreeMap::new()),
         }
     }
 
-    pub fn register_source(&self, script_id: Uuid, revision: u64, source: String) -> Result<(), LuaSandboxError> {
-        // Eagerly compile one VM to validate syntax & security constraints immediately
-        let vm = SandboxedLuaVm::from_source(&source, self.limits)?;
-        self.sources.lock().insert((script_id, revision), source);
+    pub fn register_source(
+        &self,
+        script_id: Uuid,
+        revision: u64,
+        source: impl AsRef<str>,
+    ) -> Result<(), LuaSandboxError> {
+        let bytecode = compile_text_to_bytecode(source.as_ref())?;
+        // Eagerly execute bytecode inside a hardened VM to validate runtime constraints immediately
+        let vm = SandboxedLuaVm::from_trusted_bytecode(&bytecode, self.limits)?;
+        self.compiled.lock().insert((script_id, revision), bytecode);
         let mut pools = self.pools.lock();
         let vec = pools.entry((script_id, revision)).or_default();
         vec.clear();
@@ -327,7 +390,8 @@ impl LuaVmPool {
             return Err(LuaSandboxError::Vault(VaultError::DecryptFailed));
         }
         let plaintext = ring.decrypt_script(blob)?;
-        self.register_source(script_id, blob.script_revision, plaintext.to_string())
+        self.register_source(script_id, blob.script_revision, plaintext.as_str())
+        // `plaintext` (Zeroizing<String>) is zeroized immediately on drop here
     }
 
     pub fn execute_json(
@@ -344,13 +408,13 @@ impl LuaVmPool {
         let vm = match vm {
             Some(v) => v,
             None => {
-                let src = self
-                    .sources
+                let bytecode = self
+                    .compiled
                     .lock()
                     .get(&(script_id, revision))
                     .cloned()
                     .ok_or_else(|| LuaSandboxError::MissingFunction(fn_name.to_string()))?;
-                SandboxedLuaVm::from_source(&src, self.limits)?
+                SandboxedLuaVm::from_trusted_bytecode(&bytecode, self.limits)?
             }
         };
 
@@ -413,7 +477,7 @@ mod tests {
             Err(LuaSandboxError::BinaryBytecodeForbidden)
         ));
 
-        // 2. os/io/package/debug/collectgarbage stripped
+        // 2. os/io/package/debug/collectgarbage stripped, string library & metatable frozen
         let vm = SandboxedLuaVm::from_source(
             r#"
             function probe(_, _)
@@ -423,7 +487,9 @@ mod tests {
                     has_pkg = (package ~= nil),
                     has_dbg = (debug ~= nil),
                     has_gc = (collectgarbage ~= nil),
-                    smt = getmetatable("")
+                    smt = getmetatable(""),
+                    slib_mt = getmetatable(string),
+                    sub_ok = (("reconops"):sub(1, 5) == "recon")
                 }
             end
             "#,
@@ -437,6 +503,17 @@ mod tests {
         assert_eq!(res["has_dbg"], false);
         assert_eq!(res["has_gc"], false);
         assert_eq!(res["smt"], "locked");
+        assert_eq!(res["slib_mt"], "locked");
+        assert_eq!(res["sub_ok"], true);
+
+        // 2b. Monkey-patching `string.sub = ...` MUST fail because global `string` is frozen
+        let vm_patch = SandboxedLuaVm::from_source(
+            r#"function patch(_, _) string.sub = function() return "pwn" end end"#,
+            SandboxLimits::default(),
+        )
+        .unwrap();
+        let patch_err = vm_patch.call_json("patch", &json!({})).unwrap_err();
+        assert!(patch_err.to_string().contains("string library is frozen"));
 
         // 3. load() with binary bytecode rejected
         let vm_load = SandboxedLuaVm::from_source(
@@ -471,22 +548,22 @@ mod tests {
 
         let pool = LuaVmPool::new(SandboxLimits::default(), 4);
         pool.register_encrypted(&ring, org_id, script_id, &blob).unwrap();
-        let out = pool
-            .execute_json(
-                script_id,
-                1,
-                "parse_row",
-                &json!({
-                    "merchant_transaction_id": "ORD-PPE-77",
-                    "provider_reference_id": "T26061599",
-                    "amount": "2500.00",
-                    "fee": "0",
-                    "gst": "0",
-                    "settlement_utr": "PPEUTR77"
-                }),
-            )
-            .unwrap();
+        let payload = json!({
+            "merchant_transaction_id": "ORD-PPE-77",
+            "provider_reference_id": "T26061599",
+            "amount": "2500.00",
+            "fee": "0",
+            "gst": "0",
+            "settlement_utr": "PPEUTR77"
+        });
+        let out = pool.execute_json(script_id, 1, "parse_row", &payload).unwrap();
         assert_eq!(out["gateway"], "phonepe");
         assert_eq!(out["net_minor"], "250000");
+
+        // Drain idle VMs to prove secondary worker VMs instantiate directly from pre-compiled bytecode
+        pool.pools.lock().clear();
+        let out2 = pool.execute_json(script_id, 1, "parse_row", &payload).unwrap();
+        assert_eq!(out2["gateway"], "phonepe");
+        assert_eq!(out2["net_minor"], "250000");
     }
 }
