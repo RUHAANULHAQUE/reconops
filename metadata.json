@@ -1,0 +1,5 @@
+{
+  "name": "ReconOps v2.1",
+  "description": "Deterministic 4-way payment reconciliation engine, double-entry ERP ledger, guarded SQL workbench, and cryptographic audit console.",
+  "requestFramePermissions": []
+}
